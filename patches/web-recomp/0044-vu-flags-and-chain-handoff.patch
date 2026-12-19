@@ -1,0 +1,186 @@
+diff --git a/recomp/vurecomp.cpp b/recomp/vurecomp.cpp
+index 7a6bfdd..4fc735e 100644
+--- a/recomp/vurecomp.cpp
++++ b/recomp/vurecomp.cpp
+@@ -514,6 +514,11 @@ std::string generate(const Program &p, std::string &name) {
+     }
+     // VU0: the EE reads MAC/status/clip with CFC2 at any time, so every flag update is kept
+     if (g_vu0) any_status = true;
++    // deadlocked-recomp 0045: VU1 too. MAC/status (and the FlagPipe they feed) outlive the program: the next
++    // program, or the clipper it calls into, reads them, so dropping updates that this program never reads
++    // left stale flags at program end (the 28k "flags" mismatches) and dropped big screen-edge triangles.
++    // VURECOMP_VU1_FLAG_LIVENESS=1 restores the old per-program liveness.
++    if (!std::getenv("VURECOMP_VU1_FLAG_LIVENESS")) any_status = true;
+     std::map<std::uint32_t, bool> live_in;
+     const auto successors = [&](std::uint32_t pc) {
+         std::vector<std::int64_t> s{static_cast<std::int64_t>((pc + 8u) & kMask)};
+@@ -579,8 +584,37 @@ std::string generate(const Program &p, std::string &name) {
+     std::set<int> shadowed;
+     for (std::uint32_t pc : pcs)
+         for (int reg : upper(word(p.code, pc + 4), true).shadow_reads) shadowed.insert(reg);
++    // deadlocked-recomp 0044: VU0 dead-flag elimination. A flag-setting pair whose MAC/status result no
++    // reader, exit or EE access can see keeps only its sticky status bits: every one of the next pairs up
++    // to the 8th later flag setter (the whole FlagPipe ring) is in this program, straight-line (no label
++    // the code is entered or left at, no branch, jump, E bit, unsupported pair or flag read).
++    std::set<std::uint32_t> flags_dead;
++    if (g_vu0 && !std::getenv("VURECOMP_KEEP_FLAGS")) {
++        const auto boundary = [&](std::uint32_t q) {
++            const std::uint32_t qh = word(p.code, q + 4);
++            const Lower &ql = lowers[q];
++            const bool imm = (qh & 0x80000000u) != 0;
++            return !in.count(q) || q == (p.entry & kMask) || targets.count(q) || (!imm && (!ql.supported || ql.reads_flags || ql.branch || ql.jump)) || (qh & 0x40000000u);
++        };
++        for (std::uint32_t pc : pcs) {
++            const std::uint32_t hi = word(p.code, pc + 4);
++            if (!upper_sets_flags(hi)) continue;
++            const Lower &l = lowers[pc];
++            if (!(hi & 0x80000000u) && (l.branch || l.jump || !l.supported || l.reads_flags || !l.after_upper.empty())) continue;
++            if (hi & 0x40000000u) continue;
++            std::uint32_t later = 0, q = pc;
++            bool ok = false;
++            for (int k = 0; k < 256; ++k) {
++                q = (q + 8u) & kMask;
++                if (q <= pc || boundary(q)) break;
++                if (upper_sets_flags(word(p.code, q + 4)) && ++later == 8) { ok = true; break; }
++            }
++            if (ok) flags_dead.insert(pc);
++        }
++        std::fprintf(stderr, "vu0 %016llX: %zu of %zu flag updates dead\n", static_cast<unsigned long long>(p.key), flags_dead.size(), pcs.size());
++    }
+     name = g_vu0 ? std::format("vu0_{:016X}", p.key) : std::format("vu1_{:016X}", p.key);
+-    std::string o = std::format("void {}(Vu0Regs &r, std::uint8_t *mem) {{\n    FlagPipe fl;\n    fl.start(r);\n    bool pend = false, pendj = false, ending = false;\n    std::uint32_t jpc = 0;\n    (void)pend;\n    (void)pendj;\n    (void)ending;\n    (void)jpc;\n",
++    std::string o = std::format("void {}(Vu0Regs &r, std::uint8_t *mem) {{\n    FlagPipe fl;\n    fl.start1(r);\n    bool pend = false, pendj = false, ending = false;\n    std::uint32_t jpc = 0;\n    (void)pend;\n    (void)pendj;\n    (void)ending;\n    (void)jpc;\n",
+                                 name);
+     // VU0: a pair right after a branch, jump or E bit is a delay slot; compiled code is entered and
+     // left only at other pairs, so the exact runner resumes there with npc = pc + 8 and no pending branch.
+@@ -607,7 +641,16 @@ std::string generate(const Program &p, std::string &name) {
+         const std::uint32_t lo = word(p.code, pc), hi = word(p.code, pc + 4);
+         bool out_live = false;
+         for (std::int64_t s : successors(pc)) out_live = out_live || s < 0 || !in.count(static_cast<std::uint32_t>(s)) || live_in[static_cast<std::uint32_t>(s)];
+-        const Upper u = upper(hi, any_status ? true : (any_flags && out_live));
++        Upper u = upper(hi, any_status ? true : (any_flags && out_live));
++        if (flags_dead.count(pc)) {
++            const std::string from = "fl.set_mac(r.mac, r.status); ";
++            for (std::size_t at = u.post.find("flags(r, "); at != std::string::npos; at = u.post.find("flags(r, ", at + 1)) {
++                const std::size_t end = u.post.find(from, at);
++                if (end == std::string::npos) break;
++                u.post.replace(end, from.size(), "");
++                u.post.replace(at, 9, "flags_sticky(r, ");
++            }
++        }
+         const Lower &l = lowers[pc];
+         std::string body;
+         if (keep_bk.count(pc)) body += std::format("next_bk = r.vi[{}]; ", def[pc]);
+@@ -677,6 +720,8 @@ std::string generate(const Program &p, std::string &name) {
+         replace_all(o, "vu::interpret(", "fl.flush_q(r); vu::interpret(");
+         replace_all(o, "r.tpc = ", "fl.flush_q(r); r.tpc = ");
+     }
++    // deadlocked-recomp 0046: hand the flag pipeline to the program the escape chains into.
++    if (!g_vu0 && !std::getenv("VURECOMP_NO_HANDOFF")) replace_all(o, "vu::interpret(1, ", "vu1_handoff(fl); vu::interpret(1, ");
+     if (g_vu0) replace_all(o, "vfix(", "vraw(");  // raw operands, like the exact runner
+     if (g_vu0)  // VU0 follows the exact runner's PS2 float rules (fp::), not host rounding
+         for (const char *op : {"vaddn(", "vsubn(", "vmuln(", "vmaddn(", "vmsubn(", "vadd(", "vsub(", "vmul(", "vmadd(", "vmsub(", "vftoi(", "vitof("}) {
+diff --git a/runtime/include/ps2/vu_ops.hpp b/runtime/include/ps2/vu_ops.hpp
+index d42ebd1..d8b31ff 100644
+--- a/runtime/include/ps2/vu_ops.hpp
++++ b/runtime/include/ps2/vu_ops.hpp
+@@ -8,6 +8,7 @@
+ #include <cmath>
+ #include <cstdint>
+ #include <cstring>
++#include <cstdlib>
+ #include <vector>
+ 
+ #define PS2_VU_INLINE inline __attribute__((always_inline))
+@@ -559,6 +560,19 @@ PS2_VU_INLINE void flags(Vu0Regs &r, const Reg128 &v, unsigned dest) {
+     r.status = (status & ~0x30u) | (r.status & 0x30u);
+ }
+ 
++// deadlocked-recomp 0044: a flag update no one can see (vurecomp proves it) still ORs its result
++// into the sticky status bits (6-11); MAC, the low status bits and the FlagPipe ring stay as they were.
++PS2_VU_INLINE void flags_sticky(Vu0Regs &r, const Reg128 &v, unsigned dest) {
++    const v4u x = vload(v);
++    const v4u lane = vsplat(dest) & v4u{8u, 4u, 2u, 1u};
++    const v4u z = (v4u)((x & 0x7F800000u) == 0u) & lane, sgn = (v4u)((x & 0x80000000u) != 0u) & lane, o = (v4u)((x & 0x7FFFFFFFu) == 0x7FFFFFFFu) & lane;
++    std::uint32_t st = 0;
++    if (__builtin_reduce_or(z)) st |= 0x1u;
++    if (__builtin_reduce_or(sgn)) st |= 0x2u;
++    if (__builtin_reduce_or(o)) st |= 0x8u;
++    r.status |= st << 6;
++}
++
+ PS2_VU_INLINE std::uint32_t clip_value(const Vu0Regs &r, const Reg128 &s, std::uint32_t w) {
+     const std::int32_t lim = fp::key(w & fp::kAbs);
+     std::uint32_t f = 0;
+@@ -610,6 +624,11 @@ struct FlagPipe {
+         q_pending = false;
+     }
+ 
++    // deadlocked-recomp 0046: a VU1 program entered from another one's escape (jump to a target that
++    // program doesn't cover) continues its flag pipeline: the MAC/status/clip history and the 4-cycle
++    // delays carry over, as on hardware. Starting fresh made an FCOR/FCAND right after the jump see
++    // the CLIPs of the last few cycles early, so the clipper dropped big screen-edge triangles.
++    PS2_VU_INLINE void start1(const Vu0Regs &r);
+     void start(const Vu0Regs &r) {
+         for (int i = 0; i < 8; ++i) {
+             mac_ts[i] = clip_ts[i] = 0;
+@@ -657,6 +676,24 @@ struct FlagPipe {
+     }
+ };
+ 
++inline FlagPipe g_vu1_handoff;
++inline bool g_vu1_handoff_valid = false;
++PS2_VU_INLINE void vu1_handoff(const FlagPipe &fl) {
++    g_vu1_handoff = fl;
++    g_vu1_handoff_valid = true;
++}
++PS2_VU_INLINE void FlagPipe::start1(const Vu0Regs &r) {
++    static const bool off = std::getenv("PS2_VU1_NO_HANDOFF") != nullptr;
++    if (g_vu1_handoff_valid && !off) {
++        *this = g_vu1_handoff;
++        g_vu1_handoff_valid = false;
++        q_pending = false;
++        return;
++    }
++    g_vu1_handoff_valid = false;
++    start(r);
++}
++
+ PS2_VU_INLINE std::uint8_t *qword(std::uint8_t *mem, std::uint32_t index) { return mem + (index & 1023u) * 16u; }
+ // deadlocked-recomp 0018: VU0 data memory, 4 KB (256 qwords, as the exact runner wraps it)
+ PS2_VU_INLINE std::uint8_t *qword0(std::uint8_t *mem, std::uint32_t index) { return mem + (index & 255u) * 16u; }
+diff --git a/runtime/src/vu_micro.cpp b/runtime/src/vu_micro.cpp
+index cbf8007..20d8baa 100644
+--- a/runtime/src/vu_micro.cpp
++++ b/runtime/src/vu_micro.cpp
+@@ -1042,6 +1042,7 @@ void interpret(int unit, std::uint32_t pc) {
+         g_chained = -1;
+     }
+     g_chaining = false;
++    vuops::g_vu1_handoff_valid = false;  // deadlocked-recomp 0046: the chain ended
+     flush_kick();
+ }
+ // deadlocked-recomp 0029 (diag): cycles inside compiled VU0 code, and a TSC/clock pair for the rate.
+@@ -1222,7 +1223,21 @@ void run_entry_body(int unit, std::uint32_t pc) {
+     static std::uint64_t compiled = 0, interpreted = 0;
+     static std::unordered_map<std::uint32_t, std::uint64_t> misses;
+     if (unit == 1 && !interpret_only) {
+-        const ProgramFn fn = lookup(pc);
++        ProgramFn fn = lookup(pc);
++        // deadlocked-recomp 0046 (diag): PS2_VU1_INTERP_ENTRIES=0070,2250 / PS2_VU1_INTERP_KEYS=<hex key>,...
++        // run those VU1 programs (by entry or program key) on the interpreter, to bisect compiled code.
++        static const auto parse = [](const char *name) {
++            std::vector<std::uint64_t> v;
++            if (const char *e = std::getenv(name))
++                for (const char *c = e; *c;) { char *end; v.push_back(std::strtoull(c, &end, 16)); c = *end ? end + 1 : end; }
++            return v;
++        };
++        static const std::vector<std::uint64_t> skip_entries = parse("PS2_VU1_INTERP_ENTRIES"), skip_keys = parse("PS2_VU1_INTERP_KEYS");
++        if (fn && (!skip_entries.empty() || !skip_keys.empty())) {
++            const std::uint64_t key = g_entries[(pc & 16383u) >> 3].key;
++            for (std::uint64_t e : skip_entries) if (e == (pc & 16383u)) fn = nullptr;
++            for (std::uint64_t k : skip_keys) if (k == key) fn = nullptr;
++        }
+         if (fn) {
+             ++compiled;
+             const ProgramFn jit = g_entries[(pc & 16383u) >> 3].jit;

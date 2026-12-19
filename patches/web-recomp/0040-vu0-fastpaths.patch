@@ -1,0 +1,83 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ac233e3..9aa64b8 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -134,6 +134,16 @@ if(PS2_GENERATED)
+     set(PS2_GAME_FLAGS "" CACHE STRING "Extra compiler flags for the translated game code, e.g. -O1 for a faster build")
+     separate_arguments(PS2_GAME_FLAGS_LIST NATIVE_COMMAND "${PS2_GAME_FLAGS}")
+     target_compile_options(ps2game PRIVATE ${PS2_GAME_FLAGS_LIST})
++    # deadlocked-recomp 0040: flags for the compiled VU0 programs only (vu0_*.cpp), e.g. -march=x86-64-v3 for a
++    # machine known to have AVX2 (the Steam Machine). Their exact float emulation relies on unfused products, so
++    # -ffp-contract=off is always added.
++    set(PS2_VU0_FLAGS "" CACHE STRING "Extra compiler flags for the compiled VU0 programs, e.g. -march=x86-64-v3")
++    if(PS2_VU0_FLAGS)
++        separate_arguments(PS2_VU0_FLAGS_LIST NATIVE_COMMAND "${PS2_VU0_FLAGS}")
++        list(APPEND PS2_VU0_FLAGS_LIST -ffp-contract=off)
++        file(GLOB PS2_VU0_UNITS CONFIGURE_DEPENDS "${PS2_GENERATED}/vu0_*.cpp")
++        set_source_files_properties(${PS2_VU0_UNITS} PROPERTIES COMPILE_OPTIONS "${PS2_VU0_FLAGS_LIST}")
++    endif()
+ 
+     if(EMSCRIPTEN)
+         set(PS2_WEB_ELF "" CACHE FILEPATH "Game executable preloaded as /game/core.elf")
+diff --git a/runtime/src/vu_micro.cpp b/runtime/src/vu_micro.cpp
+index 52af801..b33e543 100644
+--- a/runtime/src/vu_micro.cpp
++++ b/runtime/src/vu_micro.cpp
+@@ -1596,6 +1596,7 @@ struct PollCert {
+ bool pure_poll(const Unit &u, std::uint32_t head, const std::uint16_t *first, const std::uint16_t *vi, PollCert &c) {
+     c = PollCert{};
+     std::uint32_t pc = head, npc = (head + 8u) & 4095u;
++    std::uint32_t path[32];
+     for (std::uint32_t n = 0; n < 32u; ++n) {
+         std::uint32_t lo, hi;
+         std::memcpy(&lo, u.code + pc, 4);
+@@ -1604,7 +1605,7 @@ bool pure_poll(const Unit &u, std::uint32_t head, const std::uint16_t *first, co
+         const std::uint32_t current = pc;
+         pc = npc;
+         npc = (npc + 8u) & 4095u;
+-        c.stalls += stall_of(u, current);
++        path[n] = current;
+         if (lo != 0x8000033Cu) {
+             const unsigned it = (lo >> 16) & 15u, is = (lo >> 11) & 15u;
+             const std::int32_t imm11 = static_cast<std::int32_t>(lo << 21) >> 21;
+@@ -1627,6 +1628,20 @@ bool pure_poll(const Unit &u, std::uint32_t head, const std::uint16_t *first, co
+         ++c.len;
+         if (pc == head && npc == ((head + 8u) & 4095u)) {
+             c.reads = (c.reads & ~1u) | (1u << 16);
++            // 0040: the stall sum of a path is fixed for a code generation; keep the last one per head.
++            struct StallMemo { std::uint32_t gen = 0, len = 0, key = 0, stalls = 0; };
++            static StallMemo memo[512];
++            std::uint32_t key = 2166136261u;
++            for (std::uint32_t k = 0; k < c.len; ++k) key = (key ^ path[k]) * 16777619u;
++            StallMemo &m = memo[(head >> 3) & 511u];
++            if (m.gen != g_generation[0] || m.len != c.len || m.key != key) {
++                m.gen = g_generation[0];
++                m.len = c.len;
++                m.key = key;
++                m.stalls = 0;
++                for (std::uint32_t k = 0; k < c.len; ++k) m.stalls += stall_of(u, path[k]);
++            }
++            c.stalls = m.stalls;
+             return true;
+         }
+     }
+@@ -1939,6 +1954,19 @@ bool g_vu0_active = false;
+ 
+ void vu0_slice(Cpu &) {
+     if (!g_vu0_active) return;
++    // 0040: a VU0 blocked in a certified poll whose VI inputs are unchanged costs no timer or call.
++    if (vu::g_vu0_spin.blocked && vu::g_vu0_spin.cert && !vu::g_prof_window && vu::g_vu0_spin.gen == vu::g_generation[0]) {
++        const std::uint16_t *vi = g_cpu.vu0.vi;
++        bool wake = false;
++        for (std::uint32_t m = vu::g_vu0_spin.cert & 0xFFFEu; m && !wake; m &= m - 1u) {
++            const unsigned k = static_cast<unsigned>(__builtin_ctz(m));
++            wake = vi[k] != vu::g_vu0_spin.vi[k];
++        }
++        if (!wake) {
++            ++vu::g_vu0_skipped_syncs;
++            return;
++        }
++    }
+     vu::Vu0Timer timer(vu::g_prof_vu0_slices);
+     if (vu::vu0_slice_step()) g_vu0_active = false;
+ }

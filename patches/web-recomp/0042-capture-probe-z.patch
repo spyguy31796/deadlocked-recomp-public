@@ -1,0 +1,14 @@
+diff --git a/runtime/src/gs/gs.cpp b/runtime/src/gs/gs.cpp
+index d39fb66..00bd3c9 100644
+--- a/runtime/src/gs/gs.cpp
++++ b/runtime/src/gs/gs.cpp
+@@ -637,6 +637,9 @@ void flush() {
+ #endif
+         std::fprintf(g_log, "probe\t%llu", static_cast<unsigned long long>(g_draws - 1));
+         for (std::size_t i = 0; i + 1 < probe.size(); i += 2) std::fprintf(g_log, "\t%08X", fbw ? read_pixel(psm, fbp * 32u, fbw, probe[i], probe[i + 1]) : 0u);
++        // deadlocked-recomp 0042: and the Z buffer of the draw at the same pixels (z=...).
++        const std::uint32_t zbp = static_cast<std::uint32_t>(b.zbuf) & 0x1FFu, zpsm = 0x30u | (static_cast<std::uint32_t>(b.zbuf >> 24) & 0xFu);
++        for (std::size_t i = 0; i + 1 < probe.size(); i += 2) std::fprintf(g_log, "\tz=%08X", fbw ? read_pixel(zpsm, zbp * 32u, fbw, probe[i], probe[i + 1]) : 0u);
+         std::fprintf(g_log, "\n");
+     }
+ }

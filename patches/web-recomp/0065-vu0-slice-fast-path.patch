@@ -1,0 +1,50 @@
+diff --git a/runtime/src/vu_micro.cpp b/runtime/src/vu_micro.cpp
+index d682ede..a8d1548 100644
+--- a/runtime/src/vu_micro.cpp
++++ b/runtime/src/vu_micro.cpp
+@@ -2063,23 +2063,36 @@ namespace ps2 {
+ 
+ bool g_vu0_active = false;
+ 
++// deadlocked-recomp 0065: the certified-block skip (VU0 polling, VI inputs unchanged) is the common case of the EE's
++// per-COP2-access sync, so it runs without the timer/step frame (the slow path is a separate noinline function, so the
++// fast path saves no registers), and the VI compare is one masked 16-lane compare instead of a bit loop. Same test.
++namespace {
++__attribute__((noinline)) void vu0_slice_slow() {
++    vu::Vu0Timer timer(vu::g_prof_vu0_slices);
++    if (vu::vu0_slice_step()) g_vu0_active = false;
++}
++}
++
+ void vu0_slice(Cpu &) {
+     if (!g_vu0_active) return;
+     // 0040: a VU0 blocked in a certified poll whose VI inputs are unchanged costs no timer or call.
+     if (vu::g_vu0_spin.blocked && vu::g_vu0_spin.cert && !vu::g_prof_window && vu::g_vu0_spin.gen == vu::g_generation[0]) {
+-        const std::uint16_t *vi = g_cpu.vu0.vi;
+-        bool wake = false;
+-        for (std::uint32_t m = vu::g_vu0_spin.cert & 0xFFFEu; m && !wake; m &= m - 1u) {
+-            const unsigned k = static_cast<unsigned>(__builtin_ctz(m));
+-            wake = vi[k] != vu::g_vu0_spin.vi[k];
+-        }
+-        if (!wake) {
++        typedef std::uint16_t v16 __attribute__((vector_size(32)));
++        v16 now, was;
++        std::memcpy(&now, g_cpu.vu0.vi, 32);
++        std::memcpy(&was, vu::g_vu0_spin.vi, 32);
++        const v16 bit = {1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u, 256u, 512u, 1024u, 2048u, 4096u, 8192u, 16384u, 32768u};
++        const std::uint16_t cert = static_cast<std::uint16_t>(vu::g_vu0_spin.cert & 0xFFFEu);
++        const v16 sel = (v16)((bit & cert) != 0);
++        const v16 d = (now ^ was) & sel;
++        typedef std::uint64_t v64 __attribute__((vector_size(32)));
++        const v64 w = (v64)d;
++        if (!(w[0] | w[1] | w[2] | w[3])) {
+             ++vu::g_vu0_skipped_syncs;
+             return;
+         }
+     }
+-    vu::Vu0Timer timer(vu::g_prof_vu0_slices);
+-    if (vu::vu0_slice_step()) g_vu0_active = false;
++    vu0_slice_slow();
+ }
+ 
+ void vcallms(Cpu &, std::uint32_t address) { vu::run(0, address); }

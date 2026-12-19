@@ -1,0 +1,92 @@
+--- a/runtime/src/dispatch.cpp
++++ b/runtime/src/dispatch.cpp
+@@ -98,14 +98,33 @@
+ // The word a call checks turns with each call over the unit, so every code
+ // word of it is proven again within its check count calls, and the code words
+ // around the pc are proven every time.
++// deadlocked-recomp 0060: (from, to, at) depend only on the module's static tables and the offset, so a small
++// direct-mapped memo answers repeat pcs without the three binary searches. The check words are still read every call.
++// PS2_NEAR_MEMO=0 turns it off.
++struct NearMemo { const ModuleInfo *m = nullptr; std::uint32_t offset = 0, from = 0, to = 0, at = 0; };
++NearMemo g_near_memo[1024];
++bool near_memo_on() {
++    static const bool on = [] { const char *e = std::getenv("PS2_NEAR_MEMO"); return !e || e[0] != '0'; }();
++    return on;
++}
++
+ bool near_in_place(const Instance &i, std::uint32_t pc) {
+     const ModuleInfo &m = *i.module;
+-    std::uint32_t from, to;
+-    unit_checks(m, pc - i.base, from, to);
++    const std::uint32_t offset = pc - i.base;
++    std::uint32_t from, to, at;
++    NearMemo &e = g_near_memo[((offset >> 2) ^ (static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(&m)) >> 4)) & 1023u];
++    if (e.m == &m && e.offset == offset) {
++        from = e.from;
++        to = e.to;
++        at = e.at;
++    } else {
++        unit_checks(m, offset, from, to);
++        at = first_check(m, offset);
++        if (near_memo_on()) e = NearMemo{&m, offset, from, to, at};
++    }
+     if (from == to) return false;
+     const std::uint32_t c = from + g_spot_cursor++ % (to - from);
+     if (!check_ok(i.base, m.checks[2 * c], m.checks[2 * c + 1])) return false;
+-    const std::uint32_t at = first_check(m, pc - i.base);
+     const std::uint32_t lo = std::max(from, at > kNearChecks / 2 ? at - kNearChecks / 2 : 0u);
+     const std::uint32_t hi = std::min(to, at + kNearChecks);
+     for (std::uint32_t k = lo; k < hi; ++k)
+@@ -301,7 +320,52 @@
+     return nullptr;
+ }
+ 
++// deadlocked-recomp 0058: module_unit ran a linear scan over a module's units (~540 in an arena image) on every
++// dispatch spot check. Each module gets a lazily built index sorted by (signed) base; when its units do not overlap
++// (so the linear scan's first match is the only match) a binary search answers, otherwise the old scan does.
++// The index lives in a vector by module position (p30; p29's hash map lookup was slower in the hangar).
++// PS2_UNIT_SCAN=1 keeps the scan.
++namespace {
++struct UnitIndex { std::vector<std::int32_t> bases; std::vector<const UnitInfo *> units; const UnitInfo *last = nullptr; bool ok = false, built = false; };
++void build_index(const ModuleInfo &m, UnitIndex &x) {
++    x.built = true;
++    static const bool scan = std::getenv("PS2_UNIT_SCAN") != nullptr;
++    if (scan || m.count <= 16) return;  // short modules: the scan is as fast
++    std::vector<std::pair<std::int32_t, const UnitInfo *>> v;
++    for (std::uint32_t k = 0; k < m.count; ++k) v.push_back({static_cast<std::int32_t>(m.units[k].base), &m.units[k]});
++    std::sort(v.begin(), v.end(), [](const auto &l, const auto &r) { return l.first < r.first; });
++    for (std::size_t k = 0; k < v.size(); ++k) {
++        const std::int64_t end = static_cast<std::int64_t>(v[k].first) + v[k].second->size;
++        if (v[k].second->size == 0 || end > (std::int64_t{1} << 31)) return;
++        if (k + 1 < v.size() && end > v[k + 1].first) return;
++    }
++    for (auto &e : v) { x.bases.push_back(e.first); x.units.push_back(e.second); }
++    x.ok = true;
++}
++UnitIndex *unit_index(const ModuleInfo &m) {
++    static std::vector<UnitIndex> by_module;
++    if (!g_modules || &m < g_modules || &m >= g_modules + g_module_count) return nullptr;
++    if (by_module.size() != g_module_count) by_module.assign(g_module_count, UnitIndex{});
++    UnitIndex &x = by_module[static_cast<std::size_t>(&m - g_modules)];
++    if (!x.built) build_index(m, x);
++    return x.ok ? &x : nullptr;
++}
++}
++
+ const UnitInfo *module_unit(const ModuleInfo &m, std::uint32_t offset) {
++    if (UnitIndex *x = unit_index(m)) {
++        // p32: units do not overlap here, so the unit served last is the only answer when it holds the offset
++        // (dispatch spot checks mostly hit the same unit back to back; the scan found early units in a few steps).
++        if (const UnitInfo *l = x->last; l && offset - l->base < l->size) return l;
++        const std::int32_t o = static_cast<std::int32_t>(offset);
++        const std::int32_t *b = x->bases.data();
++        std::size_t n = x->bases.size(), lo = 0;
++        while (n > 1) { const std::size_t h = n / 2; lo = b[lo + h] <= o ? lo + h : lo; n -= h; }  // last base <= o (branchless)
++        if (b[lo] > o) return nullptr;
++        const UnitInfo *u = x->units[lo];
++        if (offset - u->base < u->size) { x->last = u; return u; }
++        return nullptr;
++    }
+     for (std::uint32_t k = 0; k < m.count; ++k)
+         if (offset - m.units[k].base < m.units[k].size) return &m.units[k];
+     return nullptr;

@@ -1,0 +1,26 @@
+deadlocked-recomp: PS2_VU0_COMPILED on by default (acts only when compiled programs are registered); PS2_VU0_COMPILED=0 turns it off.
+diff --git a/runtime/src/vu_micro.cpp b/runtime/src/vu_micro.cpp
+index ebec2d4..6dff99b 100644
+--- a/runtime/src/vu_micro.cpp
++++ b/runtime/src/vu_micro.cpp
+@@ -1086,7 +1086,7 @@ struct Prof {
+             std::fprintf(stderr, "[vu1-prof] VU0 compiled code: %.0f Mcycles/frame (TSC %.2f GHz => %.2f ms/frame)\n", g_vu0_fn_tsc / 1e6 / frames, ghz, ghz > 0 ? g_vu0_fn_tsc / ghz / 1e6 / frames : 0.0);
+         }
+         std::fprintf(stderr, "[vu1-prof] VU0 compiled: %llu calls, %llu pairs total%s\n", (unsigned long long)g_vu0_compiled_calls,
+-                     (unsigned long long)g_vu0_compiled_pairs, vu0_compiled_on() ? "" : " (off; PS2_VU0_COMPILED=1 turns it on)");
++                     (unsigned long long)g_vu0_compiled_pairs, vu0_compiled_on() ? "" : " (off, PS2_VU0_COMPILED=0)");
+         std::fprintf(stderr, "[vu1-prof] VU0 PC spin heads: %llu learned, %llu head spins total%s\n", (unsigned long long)g_vu0_heads_learned,
+                      (unsigned long long)g_vu0_head_spins, vu0_pcspin_on() ? "" : " (off, PS2_VU0_PCSPIN=0)");
+         {
+@@ -1511,8 +1511,10 @@ Vu0ProgramFn g_vu0_fn = nullptr;
+ std::uint64_t g_vu0_compiled_pairs = 0, g_vu0_compiled_calls = 0;
+ bool vu0_compiled_on() {
+     static const bool on = [] {
++        // deadlocked-recomp 0032: on by default; it only acts when compiled programs are registered
++        // (generated at build time from the user's own recording). PS2_VU0_COMPILED=0 turns it off.
+         const char *e = std::getenv("PS2_VU0_COMPILED");
+-        return e && e[0] == '1';
++        return !(e && e[0] == '0');
+     }();
+     return on;
+ }

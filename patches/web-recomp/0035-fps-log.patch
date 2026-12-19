@@ -1,0 +1,16 @@
+deadlocked-recomp: PS2_FPS_LOG=1 prints the window title stats (fps, CPU, GPU) to stderr every 5 s.
+diff --git a/host/window.cpp b/host/window.cpp
+index 99b0211..404516d 100644
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -379,6 +379,10 @@ void show_speed() {
+         std::snprintf(title + used, sizeof title - used, "  vu1 interpreted %.0f/s", static_cast<double>(interpreted - interpreted_start) / seconds);
+     }
+     SDL_SetWindowTitle(g_window, title);
++    // deadlocked-recomp 0035: PS2_FPS_LOG=1 also prints the title line (fps, CPU, GPU) to stderr every 5 seconds.
++    static const bool log = std::getenv("PS2_FPS_LOG") && std::getenv("PS2_FPS_LOG")[0] == '1';
++    static int every = 0;
++    if (log && ++every % 5 == 0) std::fprintf(stderr, "[fps] frame %llu  %s\n", static_cast<unsigned long long>(ps2::frame_count()), title);
+     start = now;
+     frames = 0;
+     emu_start = emu;

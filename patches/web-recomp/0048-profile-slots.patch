@@ -1,0 +1,13 @@
+diff --git a/host/profile.cpp b/host/profile.cpp
+index d5e5110..568aa0e 100644
+--- a/host/profile.cpp
++++ b/host/profile.cpp
+@@ -16,7 +16,7 @@
+ 
+ namespace {
+ 
+-constexpr std::size_t kSlots = 1u << 23;
++constexpr std::size_t kSlots = 1u << 25;  // deadlocked-recomp: 512 MB of code (generated units are past 128 MB)
+ constexpr std::size_t kOutside = 1u << 16;
+ std::uint32_t g_hits[kSlots];
+ std::uint32_t g_caller_hits[kSlots];

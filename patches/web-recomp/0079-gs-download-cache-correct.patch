@@ -1,0 +1,175 @@
+--- a/runtime/src/gs/gs.cpp
++++ b/runtime/src/gs/gs.cpp
+@@ -198,6 +198,63 @@
+ std::uint32_t g_transfer_serial = 0, g_stale_first = 0, g_stale_bytes = 0;
+ bool g_transfer_stale = false;
+ 
++// deadlocked-recomp 0079: GS write generations per 8 KB page (render side). A page whose last GS write (draw, host or
++// local upload, local->local copy, reset/state load) is older than its last download into g_memory still holds the
++// right bytes there, so a GS->host transfer of only such pages skips the GPU download. Everything else downloads exactly.
++// PS2_DL_REUSE=0 turns the reuse off (= p60).
++std::uint32_t g_page_written[512] = {}, g_page_fetched[512] = {}, g_write_gen = 1, g_fetch_epoch = 0, g_stale_gen = 0;
++std::uint64_t g_reused = 0, g_fetched_downloads = 0;
++bool dl_reuse() { static const bool on = [] { const char *e = std::getenv("PS2_DL_REUSE"); return !e || e[0] != '0'; }(); return on; }
++template <typename F> void for_pages(std::uint32_t first, std::uint32_t end, F f) {
++    if (end <= first) return;
++    const std::uint32_t n = std::min<std::uint32_t>((end - 1) / 8192u - first / 8192u + 1u, 512u);
++    for (std::uint32_t i = 0, p = first / 8192u; i < n; ++i) f((p + i) & 511u);
++}
++void mark_written(std::uint32_t first, std::uint32_t end) {
++    ++g_write_gen;
++    for_pages(first, end, [](std::uint32_t p) { g_page_written[p] = g_write_gen; });
++}
++void mark_all_written() { mark_written(0, 4u << 20); }
++void mark_fetched(std::uint32_t first, std::uint32_t end, std::uint32_t gen) {
++    ++g_fetch_epoch;
++    ++g_fetched_downloads;
++    for_pages(first, end, [gen](std::uint32_t p) { g_page_fetched[p] = std::max(g_page_fetched[p], gen); });
++}
++bool pages_clean(std::uint32_t first, std::uint32_t end) {
++    if (!dl_reuse() || end <= first) return false;
++    bool clean = true;
++    for_pages(first, end, [&clean](std::uint32_t p) { clean = clean && g_page_written[p] < g_page_fetched[p]; });
++    return clean;
++}
++void mark_transfer_dest(const State &s) {
++    const std::uint32_t dbp = static_cast<std::uint32_t>(s.bitbltbuf >> 32) & 0x3FFFu, dbw = static_cast<std::uint32_t>(s.bitbltbuf >> 48) & 0x3Fu;
++    const std::uint32_t dpsm = static_cast<std::uint32_t>(s.bitbltbuf >> 56) & 0x3Fu;
++    const std::uint32_t x = static_cast<std::uint32_t>(s.trxpos >> 32) & 0x7FFu, y = static_cast<std::uint32_t>(s.trxpos >> 48) & 0x7FFu;
++    const std::uint32_t w = std::max<std::uint32_t>(1, static_cast<std::uint32_t>(s.trxreg) & 0xFFFu), h = std::max<std::uint32_t>(1, static_cast<std::uint32_t>(s.trxreg >> 32) & 0xFFFu);
++    const bool half = dpsm == 0x02u || dpsm == 0x0Au || dpsm == 0x32u || dpsm == 0x3Au;
++    const std::uint32_t pw = dpsm == 0x13u || dpsm == 0x14u ? 128 : 64; // T8H/T4HL/T4HH live in 32-bit pages
++    const std::uint32_t ph = dpsm == 0x14u ? 128 : (pw == 128 || half) ? 64 : 32;
++    mark_written(page_address(dbp, dbw, x, y, pw, ph), page_address(dbp, dbw, x + w - 1, y + h - 1, pw, ph) + 8192u);
++}
++void mark_draw(const State &s) {
++    static std::uint64_t last_frame = ~0ull, last_zbuf = ~0ull, last_scissor = ~0ull;
++    static std::uint32_t last_epoch = ~0u;
++    const std::uint64_t prim = (s.prmodecont & 1u) ? s.prim : ((s.prim & 7u) | (s.prmode & ~7ull));
++    const Context &x = s.ctx[(prim >> 9) & 1u];
++    if (x.frame == last_frame && x.zbuf == last_zbuf && x.scissor == last_scissor && g_fetch_epoch == last_epoch) return;
++    last_frame = x.frame, last_zbuf = x.zbuf, last_scissor = x.scissor, last_epoch = g_fetch_epoch;
++    const std::uint32_t y0 = static_cast<std::uint32_t>(x.scissor >> 32) & 0x7FFu, y1 = static_cast<std::uint32_t>(x.scissor >> 48) & 0x7FFu;
++    const std::uint32_t x1 = static_cast<std::uint32_t>(x.scissor >> 16) & 0x7FFu;
++    const std::uint32_t fbw = static_cast<std::uint32_t>(x.frame >> 16) & 0x3Fu;
++    const auto mark = [&](std::uint32_t bp, std::uint32_t psm) {
++        const bool half = (psm & 0xFu) >= 2u;
++        const std::uint32_t ph = half ? 64 : 32;
++        mark_written(page_address(bp, fbw, 0, std::min(y0, y1), 64, ph), page_address(bp, fbw, x1, std::max(y0, y1), 64, ph) + 8192u);
++    };
++    mark((static_cast<std::uint32_t>(x.frame) & 0x1FFu) * 32u, static_cast<std::uint32_t>(x.frame >> 24) & 0x3Fu);
++    if (!((x.zbuf >> 32) & 1u)) mark((static_cast<std::uint32_t>(x.zbuf) & 0x1FFu) * 32u, static_cast<std::uint32_t>(x.zbuf >> 24) & 0xFu);
++}
++
+ // Unwrapped byte address read_pixel reads for (x, y) (it then wraps it to GS memory).
+ std::uint32_t pixel_byte_address(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y) {
+     switch (psm) {
+@@ -246,8 +303,14 @@
+     }
+     if (tight_end <= kMemorySize && tight_end != end) {
+         const std::pair<std::uint32_t, std::uint32_t> range{tight_first, tight_end - tight_first};
++        if (pages_clean(tight_first, tight_end)) {
++            ++g_reused;
++            if (t0) std::fprintf(stderr, "[dl] %llu src psm %u bp %u bw %u rect %u,%u %ux%u TIGHT-REUSE %u bytes\n", (unsigned long long)t0, spsm, sbp, sbw, x, y, w, h, tight_end - tight_first);
++            return;
++        }
+         if (queue::active() && std::find(g_seen_ranges.begin(), g_seen_ranges.end(), range) != g_seen_ranges.end()) {
+             gpu::download_async(g_memory, tight_first, tight_end - tight_first, g_transfer_serial);
++            g_stale_gen = ++g_write_gen;
+             g_transfer_stale = true;
+             g_stale_first = tight_first;
+             g_stale_bytes = tight_end - tight_first;
+@@ -255,6 +318,7 @@
+             return;
+         }
+         gpu::download(g_memory, tight_first, tight_end - tight_first);
++        mark_fetched(tight_first, tight_end, ++g_write_gen);
+         g_seen_ranges.push_back(range);
+         if (g_seen_ranges.size() > 8) g_seen_ranges.erase(g_seen_ranges.begin());
+         if (t0) std::fprintf(stderr, "[dl] %llu src psm %u bp %u bw %u rect %u,%u %ux%u TIGHT %u bytes %.3f ms\n", (unsigned long long)t0, spsm, sbp, sbw, x, y, w, h, tight_end - tight_first, (dl_now() - t0) / 1e6);
+@@ -262,12 +326,19 @@
+     }
+     if (!w || !h || x + w > 2048 || y + h > 2048 || end > kMemorySize) {
+         gpu::download(g_memory);
++        mark_fetched(0, 4u << 20, ++g_write_gen);
+         if (t0) std::fprintf(stderr, "[dl] %llu src psm %u bp %u bw %u rect %u,%u %ux%u FULL %.3f ms\n", (unsigned long long)t0, spsm, sbp, sbw, x, y, w, h, (dl_now() - t0) / 1e6);
+         return;
+     }
+     const std::pair<std::uint32_t, std::uint32_t> range{first, end - first};
++    if (pages_clean(first, end)) {
++        ++g_reused;
++        if (t0) std::fprintf(stderr, "[dl] %llu src psm %u bp %u bw %u rect %u,%u %ux%u REUSE %u bytes\n", (unsigned long long)t0, spsm, sbp, sbw, x, y, w, h, end - first);
++        return;
++    }
+     if (queue::active() && std::find(g_seen_ranges.begin(), g_seen_ranges.end(), range) != g_seen_ranges.end()) {
+         gpu::download_async(g_memory, first, end - first, g_transfer_serial);
++        g_stale_gen = ++g_write_gen;
+         g_transfer_stale = true;
+         g_stale_first = first;
+         g_stale_bytes = end - first;
+@@ -275,6 +346,7 @@
+         return;
+     }
+     gpu::download(g_memory, first, end - first);
++    mark_fetched(first, end, ++g_write_gen);
+     if (t0) std::fprintf(stderr, "[dl] %llu src psm %u bp %u bw %u rect %u,%u %ux%u SYNC %u bytes %.3f ms\n", (unsigned long long)t0, spsm, sbp, sbw, x, y, w, h, end - first, (dl_now() - t0) / 1e6);
+     g_seen_ranges.push_back(range);
+     if (g_seen_ranges.size() > 8) g_seen_ranges.erase(g_seen_ranges.begin());
+@@ -286,6 +358,7 @@
+     if (!g_transfer_stale) return;
+     g_transfer_stale = false;
+     if (!gpu::finish_download(g_transfer_serial)) gpu::download(g_memory, g_stale_first, g_stale_bytes);
++    mark_fetched(g_stale_first, g_stale_first + g_stale_bytes, g_stale_gen);
+ #endif
+ }
+ 
+@@ -510,6 +583,7 @@
+ #ifdef PS2_GPU
+     g_seen_ranges.clear();
+     g_transfer_stale = false;
++    mark_all_written();
+ #endif
+     init();
+     std::memset(&g_state, 0, sizeof g_state);
+@@ -811,7 +885,10 @@
+     if (draw) {
+         if (cpu_raster()) raster::draw(s, s.queue, needed);
+ #ifdef PS2_GPU
+-        if (gpu_on()) gpu::draw(s, s.queue, needed);
++        if (gpu_on()) {
++            mark_draw(s);
++            gpu::draw(s, s.queue, needed);
++        }
+ #endif
+         capture::prim(s, needed);
+         ++g_primitives;
+@@ -960,6 +1037,7 @@
+         g_carried = 0;
+ #ifdef PS2_GPU
+         if (gpu_on()) {
++            if ((value & 3u) != 1) mark_transfer_dest(s);
+             if ((value & 3u) == 0) gpu::image_begin(s);
+             else if ((value & 3u) == 2) gpu::local_copy(s);
+             else if ((value & 3u) == 1 && !cpu_raster()) download_source(s);
+@@ -1061,7 +1139,12 @@
+     key.qwords = qwords;
+     g_shadow.offset += qwords * 16;
+     const std::size_t bytes = static_cast<std::size_t>(qwords) * 16;
+-    {
++    // deadlocked-recomp 0079: no speculative answers by default. The cache is keyed only by the transfer registers, and the
++    // game reuses one rectangle chain at the top of GS memory (bp 16128..16383, 128x128 down to 8x8) for every texture it
++    // downsamples on the GS and reads back, so a hit returned the previous texture's bytes: garbage mip levels on faces,
++    // the Vox broadcast and the teleporter pad, in threaded (window) runs only. PS2_DL_CACHE=1 restores the 0070 cache.
++    static const bool use_cache = std::getenv("PS2_DL_CACHE") != nullptr;
++    if (use_cache) {
+         std::lock_guard lock(g_cache_mutex);
+         const auto it = std::find_if(g_download_cache.begin(), g_download_cache.end(), [&](const CachedDownload &c) { return c.key == key; });
+         if (it != g_download_cache.end() && it->data.size() == bytes) {
+@@ -1521,6 +1604,7 @@
+             scale = 1;
+         }
+         gpu::write_state(vram, scale, clut);
++        mark_all_written(); // deadlocked-recomp 0079
+     }
+ #endif
+ }

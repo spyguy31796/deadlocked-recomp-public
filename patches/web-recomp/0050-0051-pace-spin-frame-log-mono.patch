@@ -1,0 +1,42 @@
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -316,7 +316,9 @@
+     if (now > g_last + 2 * period) g_last = now;
+     while (now < g_last) {
+         const std::uint64_t left_ms = (g_last - now) * 1000 / frequency;
+-        if (left_ms > 2) SDL_Delay(static_cast<Uint32>(left_ms - 1));
++        // deadlocked-recomp 0050: PS2_PACE_SPIN=1 waits with yields instead of sleeping, so the emulation core keeps its clock.
++        static const bool spin = [] { const char *e = std::getenv("PS2_PACE_SPIN"); return e && *e == '1'; }();
++        if (left_ms > 2 && !spin) SDL_Delay(static_cast<Uint32>(left_ms - 1));
+         else std::this_thread::yield();
+         now = SDL_GetPerformanceCounter();
+     }
+@@ -415,18 +417,25 @@
+     last = now;
+ }
+ 
++// deadlocked-recomp 0051: two trailing columns, CLOCK_MONOTONIC ns of the work start (last mark) and end (t0), so
++// profiler samples (perf record -k mono) can be split per frame.
++std::uint64_t mono_ns() { timespec ts{}; clock_gettime(CLOCK_MONOTONIC, &ts); return static_cast<std::uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<std::uint64_t>(ts.tv_nsec); }
++std::uint64_t g_mark_ns = 0;
++
+ void frame_log_vblank(const std::function<void()> &post, const std::function<void()> &wait) {
+-    const std::uint64_t t0 = SDL_GetPerformanceCounter();
++    const std::uint64_t t0 = SDL_GetPerformanceCounter(), n0 = mono_ns();
+     post();
+     const std::uint64_t t1 = SDL_GetPerformanceCounter();
+     wait();
+     const std::uint64_t t2 = SDL_GetPerformanceCounter();
+     if (g_frame_log && g_frame_mark) {
+         const double queued = g_audio ? SDL_GetQueuedAudioSize(g_audio) / static_cast<double>(kAudioBytesPerMs) : -1.0;
+-        std::fprintf(g_frame_log, "%llu %.3f %.3f %.3f %.3f %.1f %.3f\n", static_cast<unsigned long long>(ps2::frame_count()), ticks_ms(t2 - g_frame_mark),
+-                     ticks_ms(t0 - g_frame_mark), ticks_ms(t1 - t0), ticks_ms(t2 - t1), queued, g_present_interval.load());
++        std::fprintf(g_frame_log, "%llu %.3f %.3f %.3f %.3f %.1f %.3f %llu %llu\n", static_cast<unsigned long long>(ps2::frame_count()), ticks_ms(t2 - g_frame_mark),
++                     ticks_ms(t0 - g_frame_mark), ticks_ms(t1 - t0), ticks_ms(t2 - t1), queued, g_present_interval.load(),
++                     static_cast<unsigned long long>(g_mark_ns), static_cast<unsigned long long>(n0));
+     }
+     g_frame_mark = t2;
++    g_mark_ns = mono_ns();
+ }
+ 
+ void on_vblank() {

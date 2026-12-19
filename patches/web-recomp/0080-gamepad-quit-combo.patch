@@ -1,0 +1,386 @@
+diff --git a/host/window.cpp b/host/window.cpp
+index 9605584..c72c572 100644
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -1,5 +1,6 @@
+ #include "window.hpp"
+ 
++#include "ps2/quit.hpp"
+ #include "ps2/system.hpp"
+ 
+ // deadlocked-recomp 0034: Windows window build (SDL2 VC package): SDL_MAIN_HANDLED, no POSIX headers, Win32 WebGPU surface.
+@@ -21,6 +22,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <string>
+ #include <thread>
+ #include <vector>
+ 
+@@ -236,7 +238,127 @@ void poll_port(int port) {
+     ps2::set_pad_axis(3, ly, port);
+ }
+ 
++// deadlocked-recomp 0080: hold Select+Start (Back+Start / View+Menu) on a game controller for 2 seconds to quit cleanly
++// (desktop mode keeps the game fullscreen; there is no other way out with a pad). Rules: both buttons on the same
++// controller, every other button and both triggers released (the game's own Start/Select presses, and combos with them, never
++// count), held without a break for the whole time. A short press does nothing. The keyboard never triggers it.
++// PS2_QUIT_COMBO=0 turns it off; PS2_QUIT_COMBO_MS=n sets another hold time (500..10000, for tests).
++// The emulation thread gets the request (ps2::request_quit): it finishes a card write in flight, flushes and fsyncs the card,
++// closes the input recording and exits with code 0. If it has not finished 10 s later the host exits anyway (code 3).
++bool quit_combo_enabled() {
++    static const bool on = [] {
++        const char *e = std::getenv("PS2_QUIT_COMBO");
++        return !(e && std::strcmp(e, "0") == 0);
++    }();
++    return on;
++}
++
++Uint64 quit_combo_ms() {
++    static const Uint64 ms = [] {
++        const char *e = std::getenv("PS2_QUIT_COMBO_MS");
++        const long v = e ? std::strtol(e, nullptr, 10) : 0;
++        return static_cast<Uint64>(v >= 500 && v <= 10000 ? v : 2000);
++    }();
++    return ms;
++}
++
++bool combo_held(SDL_GameController *pad) {
++    if (!SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_BACK) || !SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_START)) return false;
++    for (int b = 0; b < SDL_CONTROLLER_BUTTON_MAX; ++b) {
++        if (b == SDL_CONTROLLER_BUTTON_BACK || b == SDL_CONTROLLER_BUTTON_START) continue;
++        if (SDL_GameControllerGetButton(pad, static_cast<SDL_GameControllerButton>(b))) return false;
++    }
++    return SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT) <= 2000 && SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) <= 2000;
++}
++
++void check_quit_combo() {
++    static Uint64 since[2] = {};
++    if (!quit_combo_enabled() || ps2::quit_requested()) return;
++    const Uint64 now = SDL_GetTicks64();
++    for (int port = 0; port < 2; ++port) {
++        if (!g_pads[port] || !combo_held(g_pads[port])) {
++            since[port] = 0;
++            continue;
++        }
++        if (!since[port]) since[port] = now;
++        if (now - since[port] >= quit_combo_ms()) {
++            std::fprintf(stderr, "[quit] Select+Start held for %llu ms: saving the card and quitting\n", static_cast<unsigned long long>(now - since[port]));
++            ps2::request_quit();
++            return;
++        }
++    }
++}
++
++// deadlocked-recomp 0080 test hook (not for play): PS2_TEST_VPAD="ms:buttons;ms:buttons;..." attaches a virtual game controller
++// and sets the listed buttons (comma list of a,b,x,y,back,guide,start,ls,rs,l1,r1,up,down,left,right; empty = none) at ms after the
++// first poll (T) or at emulated frame N (fN).
++SDL_Joystick *g_vpad = nullptr;
++struct VpadStep {
++    Uint64 at;  // ms after the pad appeared, or an emulated frame number (step written as fN:buttons)
++    bool frame;
++    int buttons;
++};
++std::vector<VpadStep> g_vpad_steps;
++std::size_t g_vpad_next = 0;
++Uint64 g_vpad_t0 = 0;
++
++void vpad_attach() {
++    const char *spec = std::getenv("PS2_TEST_VPAD");
++    if (!spec || !*spec) return;
++    SDL_VirtualJoystickDesc desc;
++    SDL_zero(desc);
++    desc.version = SDL_VIRTUAL_JOYSTICK_DESC_VERSION;
++    desc.type = SDL_JOYSTICK_TYPE_GAMECONTROLLER;
++    desc.naxes = 6;
++    desc.nbuttons = 15;
++    desc.button_mask = 0x7FFF;
++    desc.axis_mask = 0x3F;
++    desc.name = "ps2-test-vpad";
++    SDL_JoystickAttachVirtualEx(&desc);
++    static const char *names[] = {"a", "b", "x", "y", "back", "guide", "start", "ls", "rs", "l1", "r1", "up", "down", "left", "right"};
++    std::string s = spec;
++    std::size_t pos = 0;
++    while (pos < s.size()) {
++        std::size_t end = s.find(';', pos);
++        if (end == std::string::npos) end = s.size();
++        const std::string step = s.substr(pos, end - pos);
++        pos = end + 1;
++        const auto colon = step.find(':');
++        if (colon == std::string::npos) continue;
++        const bool by_frame = step[0] == 'f';
++        VpadStep v{static_cast<Uint64>(std::strtoull(step.c_str() + (by_frame ? 1 : 0), nullptr, 10)), by_frame, 0};
++        std::string list = step.substr(colon + 1);
++        std::size_t p = 0;
++        while (p <= list.size()) {
++            std::size_t q = list.find(',', p);
++            if (q == std::string::npos) q = list.size();
++            const std::string name = list.substr(p, q - p);
++            for (int i = 0; i < 15; ++i)
++                if (name == names[i]) v.buttons |= 1 << i;
++            p = q + 1;
++        }
++        g_vpad_steps.push_back(v);
++    }
++}
++
++void vpad_tick() {
++    if (g_vpad_steps.empty()) return;
++    if (!g_vpad) {
++        for (int i = 0; i < SDL_NumJoysticks(); ++i)
++            if (SDL_JoystickIsVirtual(i)) g_vpad = SDL_JoystickOpen(i);
++        if (!g_vpad) return;
++        g_vpad_t0 = SDL_GetTicks64();
++    }
++    while (g_vpad_next < g_vpad_steps.size() &&
++           (g_vpad_steps[g_vpad_next].frame ? ps2::frame_count() >= g_vpad_steps[g_vpad_next].at : SDL_GetTicks64() - g_vpad_t0 >= g_vpad_steps[g_vpad_next].at)) {
++        for (int i = 0; i < 15; ++i) SDL_JoystickSetVirtualButton(g_vpad, i, (g_vpad_steps[g_vpad_next].buttons >> i) & 1);
++        std::fprintf(stderr, "[vpad] t+%llu ms frame %llu buttons %x\n", static_cast<unsigned long long>(SDL_GetTicks64() - g_vpad_t0), static_cast<unsigned long long>(ps2::frame_count()), g_vpad_steps[g_vpad_next].buttons);
++        ++g_vpad_next;
++    }
++}
++
+ void poll() {
++    vpad_tick();
+     SDL_Event e;
+     while (SDL_PollEvent(&e)) {
+         if (e.type == SDL_QUIT) ps2::halt("window closed");
+@@ -264,6 +386,7 @@ void poll() {
+     }
+     poll_port(0);
+     poll_port(1);
++    check_quit_combo();
+ }
+ 
+ void show_pixels(const std::uint32_t *rgba, std::uint32_t w, std::uint32_t h) {
+@@ -482,6 +605,7 @@ bool open_window(bool fullscreen) {
+         SDL_PauseAudioDevice(g_audio, 0);
+         ps2::set_audio_sink(queue_audio);
+     }
++    vpad_attach();
+     for (int i = 0; i < SDL_NumJoysticks(); ++i)
+         if (SDL_IsGameController(i)) open_pad(i);
+     if (fullscreen) SDL_ShowCursor(SDL_DISABLE);
+@@ -526,8 +650,20 @@ int run_window(const std::function<int()> &emulate) {
+         show_speed();
+         note_present();
+     };
++    Uint64 quit_at = 0;
+     while (!done.load()) {
+         poll();
++        // deadlocked-recomp 0080: the quit combo must always get the user out; if the emulation thread has not wound down 10 s
++        // after the request, leave without it (the card file is only ever replaced whole, so this cannot truncate it)
++        if (ps2::quit_requested()) {
++            if (!quit_at) quit_at = SDL_GetTicks64();
++            else if (SDL_GetTicks64() - quit_at > 10000) {
++                std::fprintf(stderr, "[quit] emulation did not stop within 10 s, exiting anyway\n");
++                std::fflush(nullptr);
++                SDL_Quit();
++                std::_Exit(3);
++            }
++        }
+         if (ps2::render_pending(g_gpu_present, g_gpu_present ? none : copy, before, 8.0) == ps2::Rendered::idle) ps2::wait_render_work(4);
+     }
+     emulation.join();
+diff --git a/runtime/include/ps2/input_rec.hpp b/runtime/include/ps2/input_rec.hpp
+index 8f17023..387097f 100644
+--- a/runtime/include/ps2/input_rec.hpp
++++ b/runtime/include/ps2/input_rec.hpp
+@@ -18,5 +18,7 @@ bool playing();
+ void on_poll(int port, bool &connected, std::uint16_t &buttons, std::uint8_t axes[4], std::uint8_t pressure[16]);
+ std::time_t wall_time();  // time(nullptr), or the recorded session's clock during replay
+ void flush();
++// deadlocked-recomp 0080: end of run (also the quit combo): flush, fsync and close the recording file.
++void close();
+ 
+ }
+diff --git a/runtime/include/ps2/quit.hpp b/runtime/include/ps2/quit.hpp
+new file mode 100644
+index 0000000..8e083a3
+--- /dev/null
++++ b/runtime/include/ps2/quit.hpp
+@@ -0,0 +1,11 @@
++#pragma once
++
++// deadlocked-recomp 0080: gamepad hold-to-quit. The window host asks for a quit; the emulation thread honours it at the
++// next vblank (after a pending memory card write has gone out), halts normally, and the run ends with a card fsync and
++// a closed input recording.
++namespace ps2 {
++
++void request_quit();
++bool quit_requested();
++
++}
+diff --git a/runtime/src/input_rec.cpp b/runtime/src/input_rec.cpp
+index e707804..75b4b50 100644
+--- a/runtime/src/input_rec.cpp
++++ b/runtime/src/input_rec.cpp
+@@ -6,6 +6,9 @@
+ #include <cstring>
+ #include <fstream>
+ #include <vector>
++#ifndef _WIN32
++#include <unistd.h>
++#endif
+ 
+ namespace ps2::input_rec {
+ namespace {
+@@ -143,4 +146,15 @@ void flush() {
+     if (g_out) std::fflush(g_out);
+ }
+ 
++void close() {
++    if (!g_out) return;
++    std::fflush(g_out);
++#ifndef _WIN32
++    ::fsync(::fileno(g_out));
++#endif
++    std::fclose(g_out);
++    g_out = nullptr;
++    std::fprintf(stderr, "[input] recording closed\n");
++}
++
+ }  // namespace ps2::input_rec
+diff --git a/runtime/src/iop/sio2.cpp b/runtime/src/iop/sio2.cpp
+index 56550bd..506d414 100644
+--- a/runtime/src/iop/sio2.cpp
++++ b/runtime/src/iop/sio2.cpp
+@@ -14,6 +14,13 @@
+ #include <cstring>
+ #include <deque>
+ #include <fstream>
++#include <cstdio>
++#include <filesystem>
++#include <string>
++#ifndef _WIN32
++#include <fcntl.h>
++#include <unistd.h>
++#endif
+ #include <vector>
+ 
+ namespace ps2::iop::sio2 {
+@@ -346,9 +353,56 @@ void flush_cards() {
+         return;
+     }
+     out.close();
++    std::fprintf(stderr, "[mc] card file written (frame %llu)\n", static_cast<unsigned long long>(frame_count()));
+     if (g_options.on_memcard_saved) g_options.on_memcard_saved();
+ }
+ 
++bool card_pending() { return g_card.dirty; }
++
++// deadlocked-recomp 0080: called once when the run ends (normal exit, window close, quit combo). Unlike flush_cards() it
++// does not wait for 50 quiet frames, writes through a temp file renamed over the card (a kill mid-write cannot leave a
++// truncated card) and fsyncs the file and its folder. A card with no pending write is only fsynced.
++void flush_cards_final() {
++    Card &c = g_card;
++    const std::string &path = g_options.memcard_path;
++    if (!c.present || path.empty()) return;
++#ifndef _WIN32
++    const auto sync_path = [](const std::string &p, int flags) {
++        const int fd = ::open(p.c_str(), flags);
++        if (fd >= 0) {
++            ::fsync(fd);
++            ::close(fd);
++        }
++    };
++#endif
++    if (c.dirty) {
++        const std::string tmp = path + ".tmp";
++        std::FILE *f = std::fopen(tmp.c_str(), "wb");
++        bool ok = f && std::fwrite(c.data.data(), 1, c.data.size(), f) == c.data.size() && std::fflush(f) == 0;
++#ifndef _WIN32
++        if (ok) ok = ::fsync(::fileno(f)) == 0;
++#endif
++        if (f && std::fclose(f) != 0) ok = false;
++        std::error_code ec;
++        if (ok) std::filesystem::rename(tmp, path, ec);
++        if (!ok || ec) {
++            std::fprintf(stderr, "[mc] final write of %s failed\n", path.c_str());
++            std::filesystem::remove(tmp, ec);
++            return;
++        }
++        c.dirty = false;
++        std::uint64_t h = 1469598103934665603ull;
++        for (std::uint8_t b : c.data) h = (h ^ b) * 1099511628211ull;
++        std::fprintf(stderr, "[mc] final card write: %s, %zu bytes, fnv %016llx (fsync)\n", path.c_str(), c.data.size(), static_cast<unsigned long long>(h));
++        if (g_options.on_memcard_saved) g_options.on_memcard_saved();
++    }
++#ifndef _WIN32
++    sync_path(path, O_RDONLY);
++    const auto slash = path.find_last_of('/');
++    sync_path(slash == std::string::npos ? "." : (slash == 0 ? "/" : path.substr(0, slash)), O_RDONLY | O_DIRECTORY);
++#endif
++}
++
+ std::uint32_t read(std::uint32_t a) {
+     if (a >= 0x1F808200u && a < 0x1F808240u) return g_send3[(a - 0x1F808200u) / 4];
+     if (a >= 0x1F808240u && a < 0x1F808260u) {
+diff --git a/runtime/src/iop/sio2.hpp b/runtime/src/iop/sio2.hpp
+index 1068dad..03abcad 100644
+--- a/runtime/src/iop/sio2.hpp
++++ b/runtime/src/iop/sio2.hpp
+@@ -20,5 +20,8 @@ void set_pressure(int pad, int button, std::uint8_t value);
+ void set_connected(int pad, bool connected);
+ std::uint16_t rumble(int pad);
+ void flush_cards();
++// deadlocked-recomp 0080: a card write has not reached the card file yet / final flush: atomic write + fsync of the card file
++bool card_pending();
++void flush_cards_final();
+ 
+ }
+diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
+index 2859bb7..7c2fb37 100644
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -13,7 +13,9 @@
+ #include "ps2/disc.hpp"
+ #include "kernel.hpp"
+ #include "ps2/generated.hpp"
++#include "ps2/input_rec.hpp"
+ #include "ps2/memory.hpp"
++#include "ps2/quit.hpp"
+ #include "ps2/state.hpp"
+ #include "ps2/state_request.hpp"
+ #include "ps2/system.hpp"
+@@ -54,6 +56,7 @@ std::uint64_t g_base = 0;
+ std::int64_t g_given = 0;
+ std::vector<Event> g_events;
+ bool g_halted = false;
++std::atomic<bool> g_quit_req{false};
+ std::string g_halt_reason;
+ std::uint64_t g_frames = 0;
+ std::uint64_t g_iop_synced = 0;
+@@ -180,6 +183,13 @@ void vblank() {
+     schedule(hw::kEventVblankEnd + 100, now() + hblank_cycles() * 22u, [] { iop::vblank(false); });
+     kernel::on_vblank_start();
+     if (g_options.max_frames && g_frames >= g_options.max_frames) halt("frame limit reached");
++    // deadlocked-recomp 0080: quit requested by the host (gamepad hold combo). A card write that has not reached the file
++    // yet is given up to 10 s of emulated time to finish, so a quit never cuts a save in half; then a normal halt.
++    if (g_quit_req.load(std::memory_order_acquire)) {
++        static std::uint32_t waited = 0;
++        if (iop::sio2::card_pending() && waited == 0) std::fprintf(stderr, "[quit] a memory card write is in flight, waiting for it to reach the card file\n");
++        if (!iop::sio2::card_pending() || ++waited > 600) halt("quit requested");
++    }
+     if (g_options.save_state_frame && g_frames == g_options.save_state_frame) g_state_request = true;
+     schedule(hw::kEventVblank, now() + frame_cycles(), vblank);
+ }
+@@ -255,6 +265,8 @@ void halt(const std::string &reason) {
+ }
+ 
+ bool halted() { return g_halted; }
++void request_quit() { g_quit_req.store(true, std::memory_order_release); }
++bool quit_requested() { return g_quit_req.load(std::memory_order_acquire); }
+ const std::string &halt_reason() { return g_halt_reason; }
+ 
+ bool request_state_operation(bool loading, const char *path, void (*complete)(bool, bool)) {
+@@ -473,6 +485,9 @@ int run() {
+         if (c.budget <= 0) refill(c);
+         dispatch(c, 0, 0);
+     }
++    // deadlocked-recomp 0080: pending card writes out with fsync, input recording closed
++    iop::sio2::flush_cards_final();
++    input_rec::close();
+     kernel::dump();
+     iop::dump();
+     sif::dump();

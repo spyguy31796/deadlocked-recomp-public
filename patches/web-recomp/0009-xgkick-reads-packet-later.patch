@@ -1,0 +1,68 @@
+deadlocked-recomp fix: XGKICK reads its packet at the next XGKICK or the end of the VU1 program (as the real GIF reads it while VU1 runs); PS2_XGKICK_EAGER=1 restores reading at the kick.
+--- a/runtime/src/vu_micro.cpp
++++ b/runtime/src/vu_micro.cpp
+@@ -498,8 +498,35 @@
+ 
+ void check_kick(Unit &u, std::uint32_t address);
+ 
++void xgkick_now(Unit &u, std::uint32_t address);
++
++// deadlocked-recomp: a real XGKICK starts a PATH1 transfer that the GIF reads while VU1 keeps
++// running, and stalls a second XGKICK until it is done. Programs count on that: Deadlocked's VU1
++// program 00A8 kicks a packet and only then writes its later GIF tags (with EOP). Reading the
++// packet at the kick saw those tags unfinished, PATH1 took vertex data for tags and swallowed the
++// following packets (most level geometry never drew). So the packet is read at the next XGKICK or
++// when the program ends. PS2_XGKICK_EAGER=1 restores reading at the kick.
++struct PendingKick { bool pending = false; Unit u{}; std::uint32_t address = 0; };
++PendingKick g_pending_kick;
++
++bool kick_lazy() { static const bool lazy = std::getenv("PS2_XGKICK_EAGER") == nullptr; return lazy; }
++
++void flush_kick() {
++    if (!g_pending_kick.pending) return;
++    g_pending_kick.pending = false;
++    xgkick_now(g_pending_kick.u, g_pending_kick.address);
++}
++
+ void xgkick(Unit &u, std::uint32_t address) {
+     if (g_reference_dry) return;
++    if (!kick_lazy() || u.data != g_vu1_mem) { xgkick_now(u, address); return; }
++    flush_kick();
++    g_pending_kick.pending = true;
++    g_pending_kick.u = u;
++    g_pending_kick.address = address;
++}
++
++void xgkick_now(Unit &u, std::uint32_t address) {
+     static const bool check = std::getenv("PS2_XGKICK_CHECK") != nullptr;
+     if (check) [[unlikely]] check_kick(u, address);
+     std::uint8_t buffer[16 * 1024 + 16];
+@@ -998,6 +1025,7 @@
+         g_chained = -1;
+     }
+     g_chaining = false;
++    flush_kick();
+ }
+ 
+ // deadlocked-recomp: PS2_VU1_PROF=FROM,COUNT times every VU1 program call in frames [FROM, FROM+COUNT)
+@@ -1082,7 +1110,11 @@
+     st.steps += g_prof_steps - steps0; st.kick_ns += g_prof_kick_ns - kns0; st.kick_qw += g_prof_kick_qw - kqw0; st.kicks += g_prof_kicks - k0;
+ }
+ 
+-void run_entry_inner(int unit, std::uint32_t pc) {
++void run_entry_body(int unit, std::uint32_t pc);
++
++void run_entry_inner(int unit, std::uint32_t pc) { run_entry_body(unit, pc); }
++
++void run_entry_body(int unit, std::uint32_t pc) {
+     if (unit == 1) g_kick_entry = pc;
+     // Compiled programs are the default; retain an interpreter override for
+     // differential checks and diagnosing newly recorded programs.
+@@ -1486,6 +1518,7 @@
+     start_exact(x, n, address);
+     if (!step_exact(x, 1'000'000))
+         std::fprintf(stderr, "[vu%d] program at 0x%04X did not end\n", n, address);
++    if (n == 1) flush_kick();
+ }
+ 
+ }

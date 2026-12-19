@@ -1,0 +1,14 @@
+deadlocked-recomp diagnostics: PS2_CAPTURE_VERTS=N logs the vertices of captured draw N.
+--- a/runtime/src/gs/gs.cpp
++++ b/runtime/src/gs/gs.cpp
+@@ -682,6 +682,10 @@
+     const float tw = static_cast<float>(1u << ((x.tex0 >> 26) & 15u)), th = static_cast<float>(1u << ((x.tex0 >> 30) & 15u));
+     for (int i = 0; i < needed; ++i) {
+         const Vertex &v = s.queue[i];
++        // deadlocked-recomp: PS2_CAPTURE_VERTS=N logs every vertex of captured draw N.
++        static const long long verts = std::getenv("PS2_CAPTURE_VERTS") ? std::atoll(std::getenv("PS2_CAPTURE_VERTS")) : -1;
++        if (verts >= 0 && g_draws == static_cast<std::uint64_t>(verts))
++            std::fprintf(g_log, "vert\t%u\t%.2f\t%.2f\t%08X\t%02X%02X%02X\t%d\t%g\t%g\t%g\t%d\n", static_cast<unsigned>(i), v.x / 16.0 - ox, v.y / 16.0 - oy, v.z, v.r, v.g, v.b, v.a, v.s, v.t, v.q, v.f);
+         b.amin = std::min<int>(b.amin, v.a); b.amax = std::max<int>(b.amax, v.a);
+         b.fmin = std::min<int>(b.fmin, v.f); b.fmax = std::max<int>(b.fmax, v.f);
+         if (b.rgb_first < 0) b.rgb_first = v.r | (v.g << 8) | (v.b << 16);

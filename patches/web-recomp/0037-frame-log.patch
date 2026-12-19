@@ -1,0 +1,93 @@
+From 8712df766ea6524eb6b65db8e785a7305b1f8a0f Mon Sep 17 00:00:00 2001
+From: spyguy31796 <19476204+spyguy31796@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 15:53:02 -0800
+Subject: [PATCH] p37
+
+---
+ host/window.cpp | 49 ++++++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 46 insertions(+), 3 deletions(-)
+
+diff --git a/host/window.cpp b/host/window.cpp
+index 404516d..aaa16ce 100644
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -393,8 +393,39 @@ void show_speed() {
+     gpu_start = gpu;
+ }
+ 
++// deadlocked-recomp 0037: PS2_FRAME_LOG=FILE writes one line per emulated frame: frame, wall ms since the previous vblank,
++// emulation work ms, wait for the render thread (present backpressure), pace wait (audio/timer), audio queued ms,
++// and the render thread's interval between the last two presents.
++std::FILE *g_frame_log = nullptr;
++std::atomic<double> g_present_interval{0.0};
++std::uint64_t g_frame_mark = 0;
++
++double ticks_ms(std::uint64_t t) { return static_cast<double>(t) * 1000.0 / static_cast<double>(SDL_GetPerformanceFrequency()); }
++
++void note_present() {
++    static std::uint64_t last = 0;
++    const std::uint64_t now = SDL_GetPerformanceCounter();
++    if (last) g_present_interval.store(ticks_ms(now - last));
++    last = now;
++}
++
++void frame_log_vblank(const std::function<void()> &post, const std::function<void()> &wait) {
++    const std::uint64_t t0 = SDL_GetPerformanceCounter();
++    post();
++    const std::uint64_t t1 = SDL_GetPerformanceCounter();
++    wait();
++    const std::uint64_t t2 = SDL_GetPerformanceCounter();
++    if (g_frame_log && g_frame_mark) {
++        const double queued = g_audio ? SDL_GetQueuedAudioSize(g_audio) / static_cast<double>(kAudioBytesPerMs) : -1.0;
++        std::fprintf(g_frame_log, "%llu %.3f %.3f %.3f %.3f %.1f %.3f\n", static_cast<unsigned long long>(ps2::frame_count()), ticks_ms(t2 - g_frame_mark),
++                     ticks_ms(t0 - g_frame_mark), ticks_ms(t1 - t0), ticks_ms(t2 - t1), queued, g_present_interval.load());
++    }
++    g_frame_mark = t2;
++}
++
+ void on_vblank() {
+     show_speed();
++    note_present();
+     poll();
+     present();
+     pace();
+@@ -452,9 +483,16 @@ int run_window(const std::function<int()> &emulate) {
+         ps2::g_options.on_vblank = on_vblank;
+         return emulate();
+     }
++    if (const char *path = std::getenv("PS2_FRAME_LOG"); path && *path) {
++        g_frame_log = std::fopen(path, "w");
++        if (g_frame_log) std::fprintf(g_frame_log, "# frame wall_ms work_ms present_wait_ms pace_ms audio_ms present_interval_ms\n");
++    }
+     ps2::g_options.on_vblank = [] {
+-        ps2::post_present();
+-        pace();
++        if (g_frame_log) frame_log_vblank([] { ps2::post_present(); }, [] { pace(); });
++        else {
++            ps2::post_present();
++            pace();
++        }
+     };
+     ps2::start_render_thread();
+     if (!std::getenv("PS2_NO_VU_THREAD")) {
+@@ -469,11 +507,16 @@ int run_window(const std::function<int()> &emulate) {
+         ps2::wake_render_thread();
+     });
+     const std::function<void(const std::uint32_t *, std::uint32_t, std::uint32_t)> copy = show_pixels, none;
++    const std::function<void()> before = [] {
++        show_speed();
++        note_present();
++    };
+     while (!done.load()) {
+         poll();
+-        if (ps2::render_pending(g_gpu_present, g_gpu_present ? none : copy, show_speed, 8.0) == ps2::Rendered::idle) ps2::wait_render_work(4);
++        if (ps2::render_pending(g_gpu_present, g_gpu_present ? none : copy, before, 8.0) == ps2::Rendered::idle) ps2::wait_render_work(4);
+     }
+     emulation.join();
++    if (g_frame_log) std::fclose(g_frame_log);
+     SDL_Quit();
+     std::fflush(nullptr);
+     std::_Exit(result);
+-- 
+2.47.3
+

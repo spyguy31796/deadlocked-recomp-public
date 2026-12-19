@@ -1,0 +1,22 @@
+deadlocked-recomp: PS2_TIME starts at the first frame inside its window, so a run resumed from a state at FROM is timed correctly.
+diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
+index b5aba51..2859bb7 100644
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -140,10 +140,14 @@ void time_frames() {
+     static const std::uint64_t from = (spec[0] == '+' ? g_frames : 0) + std::strtoull(spec + (spec[0] == '+'), nullptr, 10);
+     static const std::uint64_t count = std::strchr(spec, ',') ? std::strtoull(std::strchr(spec, ',') + 1, nullptr, 10) : 500;
+     static std::chrono::steady_clock::time_point start;
+-    if (g_frames == from) {
++    static bool started = false;
++    // deadlocked-recomp 0033: a run resumed from a state at or after FROM never passes g_frames == from, so start at the
++    // first frame inside the window (and report nothing if the window was never entered).
++    if (!started && g_frames >= from && g_frames < from + count) {
+         gs::flush_and_wait();
+         start = std::chrono::steady_clock::now();
+-    } else if (g_frames == from + count) {
++        started = true;
++    } else if (started && g_frames == from + count) {
+         gs::flush_and_wait();
+         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+         std::fprintf(stderr, "[time] frames %llu-%llu: %.2f ms per frame\n", static_cast<unsigned long long>(from), static_cast<unsigned long long>(from + count), ms / static_cast<double>(count));

@@ -1,0 +1,88 @@
+deadlocked-recomp: PS2_VU0_CHECK=1 reruns each compiled VU0 stretch on the exact runner, keeps the exact result and logs differences.
+diff --git a/runtime/src/vu_micro.cpp b/runtime/src/vu_micro.cpp
+index 5a11fc9..97efee1 100644
+--- a/runtime/src/vu_micro.cpp
++++ b/runtime/src/vu_micro.cpp
+@@ -1033,6 +1033,8 @@ void interpret(int unit, std::uint32_t pc) {
+ // deadlocked-recomp 0004 spin-detection counters (defined below)
+ extern std::uint64_t g_vu0_work_pairs, g_vu0_spin_pairs, g_vu0_skipped_syncs, g_vu0_head_spins, g_vu0_heads_learned, g_vu0_compiled_calls, g_vu0_compiled_pairs;
+ bool vu0_compiled_on();
++bool vu0_check_on();
++extern std::uint64_t g_vu0_check_runs, g_vu0_check_bad;
+ // deadlocked-recomp 0016 (PS2_VU1_PROF): VU0 programs by start address.
+ struct Vu0Stat { std::uint64_t calls = 0, alongside = 0, work = 0, spin = 0; };
+ std::unordered_map<std::uint32_t, Vu0Stat> g_vu0_by_addr;
+@@ -1072,6 +1074,7 @@ struct Prof {
+                      (g_vu0_work_pairs - work0) / frames, (g_vu0_spin_pairs - spin0) / frames,
+                      100.0 * (g_vu0_spin_pairs - spin0) / std::max<double>(1.0, double(g_vu0_work_pairs - work0 + g_vu0_spin_pairs - spin0)),
+                      (g_vu0_skipped_syncs - skip0) / frames, vu0_spin_on() ? "on" : "off (PS2_VU0_SPIN=0)");
++        if (vu0_check_on()) std::fprintf(stderr, "[vu1-prof] VU0 check: %llu stretches compared, %llu differ\n", (unsigned long long)g_vu0_check_runs, (unsigned long long)g_vu0_check_bad);
+         std::fprintf(stderr, "[vu1-prof] VU0 compiled: %llu calls, %llu pairs total%s\n", (unsigned long long)g_vu0_compiled_calls,
+                      (unsigned long long)g_vu0_compiled_pairs, vu0_compiled_on() ? "" : " (off; PS2_VU0_COMPILED=1 turns it on)");
+         std::fprintf(stderr, "[vu1-prof] VU0 PC spin heads: %llu learned, %llu head spins total%s\n", (unsigned long long)g_vu0_heads_learned,
+@@ -1503,6 +1506,36 @@ bool vu0_compiled_on() {
+     }();
+     return on;
+ }
++// deadlocked-recomp 0020: PS2_VU0_CHECK=1 (with PS2_VU0_COMPILED=1) reruns every compiled stretch on the
++// exact runner from the same state, keeps the exact result, and logs the first 40 stretches that differ.
++bool vu0_check_on() {
++    static const bool on = std::getenv("PS2_VU0_CHECK") != nullptr;
++    return on;
++}
++std::uint64_t g_vu0_check_runs = 0, g_vu0_check_bad = 0;
++void vu0_check_report(std::uint32_t start, std::uint32_t n, const Vu0Regs &c, const Vu0Regs &e, const std::uint8_t *cm, const std::uint8_t *em) {
++    ++g_vu0_check_bad;
++    if (g_vu0_check_bad > 40) return;
++    std::string d;
++    char b[160];
++    for (int i = 0; i < 32; ++i)
++        if (std::memcmp(&c.vf[i], &e.vf[i], 16)) {
++            std::snprintf(b, sizeof b, " vf%d c=%08X,%08X,%08X,%08X e=%08X,%08X,%08X,%08X", i, c.vf[i].w[0], c.vf[i].w[1], c.vf[i].w[2], c.vf[i].w[3], e.vf[i].w[0], e.vf[i].w[1], e.vf[i].w[2], e.vf[i].w[3]);
++            d += b;
++        }
++    if (std::memcmp(&c.acc, &e.acc, 16)) {
++        std::snprintf(b, sizeof b, " acc c=%08X,%08X,%08X,%08X e=%08X,%08X,%08X,%08X", c.acc.w[0], c.acc.w[1], c.acc.w[2], c.acc.w[3], e.acc.w[0], e.acc.w[1], e.acc.w[2], e.acc.w[3]);
++        d += b;
++    }
++    for (int i = 0; i < 16; ++i)
++        if (c.vi[i] != e.vi[i]) { std::snprintf(b, sizeof b, " vi%d c=%04X e=%04X", i, c.vi[i], e.vi[i]); d += b; }
++    const auto one = [&](const char *name, std::uint32_t x, std::uint32_t y) { if (x != y) { std::snprintf(b, sizeof b, " %s c=%08X e=%08X", name, x, y); d += b; } };
++    one("q", c.q, e.q); one("p", c.p, e.p); one("i", c.i, e.i); one("r", c.r, e.r); one("mac", c.mac, e.mac); one("status", c.status, e.status); one("clip", c.clip, e.clip);
++    for (int q = 0; q < 256; ++q)
++        if (std::memcmp(cm + q * 16, em + q * 16, 16)) { std::snprintf(b, sizeof b, " mem[%d]", q); d += b; }
++    std::fprintf(stderr, "[vu0-check] start 0x%04X pairs %u:%s\n", start, n, d.c_str());
++}
++
+ Vu0ProgramFn vu0_lookup(std::uint32_t address) {
+     static std::uint32_t gen = 0;
+     static std::unordered_map<std::uint32_t, Vu0ProgramFn> cache;
+@@ -1560,9 +1593,27 @@ bool step_pcspin(std::uint32_t budget, std::uint32_t chunk) {
+         std::uint32_t n = 0;
+         if (g_vu0_fn && !x.ending && x.npc == ((x.pc + 8u) & 4095u)) {
+             const std::uint32_t t0 = x.pipe.t;
++            static Vu0Regs r0;
++            static std::uint8_t m0[4096], mc[4096];
++            static ExactRun x0;
++            const bool check = vu0_check_on();
++            if (check) { r0 = r; std::memcpy(m0, g_vu0_mem, 4096); x0 = x; }
+             const std::uint64_t res = g_vu0_fn(r, g_vu0_mem, x.pipe, x.pc, t0 + want, g_vu0_heads);
+             n = x.pipe.t - t0;
+-            if (n && !(res & kVu0NotRun)) {
++            if (check && n && !(res & kVu0NotRun)) {
++                const Vu0Regs rc = r;
++                std::memcpy(mc, g_vu0_mem, 4096);
++                r = r0;
++                std::memcpy(g_vu0_mem, m0, 4096);
++                x = x0;
++                x.heads = nullptr;
++                ended = step_exact(x, n);
++                x.heads = g_vu0_heads;
++                ++g_vu0_check_runs;
++                if (std::memcmp(&rc, &r, kVu0RegBytes) || std::memcmp(mc, g_vu0_mem, 4096) || ((res & kVu0Ended) != 0) != ended)
++                    vu0_check_report(x0.pc, n, rc, r, mc, g_vu0_mem);
++                n = x.steps;
++            } else if (n && !(res & kVu0NotRun)) {
+                 ++g_vu0_compiled_calls;
+                 g_vu0_compiled_pairs += n;
+                 if (res & kVu0Ended) ended = true;

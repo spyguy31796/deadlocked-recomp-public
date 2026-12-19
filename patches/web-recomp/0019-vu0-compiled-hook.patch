@@ -1,0 +1,136 @@
+deadlocked-recomp: PS2_VU0_COMPILED=1 runs VU0 programs compiled by vurecomp --vu0 inside the PC-spin stepper (default off).
+diff --git a/host/main.cpp b/host/main.cpp
+index ade4cba..2608a33 100644
+--- a/host/main.cpp
++++ b/host/main.cpp
+@@ -18,6 +18,7 @@
+ 
+ void register_generated_code();
+ void register_generated_vu();
++void register_generated_vu0();  // deadlocked-recomp 0019
+ 
+ namespace {
+ 
+@@ -120,6 +121,7 @@ int main(int argc, char **argv) {
+ #endif
+     register_generated_code();
+     register_generated_vu();
++    register_generated_vu0();
+     const auto emulate = [&]() -> int {
+         std::uint32_t entry = 0;
+         if (!ps2::load_elf(argv[1], entry)) {
+diff --git a/runtime/src/vu_micro.cpp b/runtime/src/vu_micro.cpp
+index 04ad327..5a11fc9 100644
+--- a/runtime/src/vu_micro.cpp
++++ b/runtime/src/vu_micro.cpp
+@@ -1031,7 +1031,8 @@ void interpret(int unit, std::uint32_t pc) {
+ // deadlocked-recomp: PS2_VU1_PROF=FROM,COUNT times every VU1 program call in frames [FROM, FROM+COUNT)
+ // and prints the VU1 share of wall time plus the busiest programs (entry address, calls, ms).
+ // deadlocked-recomp 0004 spin-detection counters (defined below)
+-extern std::uint64_t g_vu0_work_pairs, g_vu0_spin_pairs, g_vu0_skipped_syncs, g_vu0_head_spins, g_vu0_heads_learned;
++extern std::uint64_t g_vu0_work_pairs, g_vu0_spin_pairs, g_vu0_skipped_syncs, g_vu0_head_spins, g_vu0_heads_learned, g_vu0_compiled_calls, g_vu0_compiled_pairs;
++bool vu0_compiled_on();
+ // deadlocked-recomp 0016 (PS2_VU1_PROF): VU0 programs by start address.
+ struct Vu0Stat { std::uint64_t calls = 0, alongside = 0, work = 0, spin = 0; };
+ std::unordered_map<std::uint32_t, Vu0Stat> g_vu0_by_addr;
+@@ -1071,6 +1072,8 @@ struct Prof {
+                      (g_vu0_work_pairs - work0) / frames, (g_vu0_spin_pairs - spin0) / frames,
+                      100.0 * (g_vu0_spin_pairs - spin0) / std::max<double>(1.0, double(g_vu0_work_pairs - work0 + g_vu0_spin_pairs - spin0)),
+                      (g_vu0_skipped_syncs - skip0) / frames, vu0_spin_on() ? "on" : "off (PS2_VU0_SPIN=0)");
++        std::fprintf(stderr, "[vu1-prof] VU0 compiled: %llu calls, %llu pairs total%s\n", (unsigned long long)g_vu0_compiled_calls,
++                     (unsigned long long)g_vu0_compiled_pairs, vu0_compiled_on() ? "" : " (off; PS2_VU0_COMPILED=1 turns it on)");
+         std::fprintf(stderr, "[vu1-prof] VU0 PC spin heads: %llu learned, %llu head spins total%s\n", (unsigned long long)g_vu0_heads_learned,
+                      (unsigned long long)g_vu0_head_spins, vu0_pcspin_on() ? "" : " (off, PS2_VU0_PCSPIN=0)");
+         {
+@@ -1487,6 +1490,30 @@ struct Vu0Head {
+ Vu0Head g_vu0_head;
+ std::uint64_t g_vu0_head_spins = 0, g_vu0_heads_learned = 0;
+ 
++// deadlocked-recomp 0019: VU0 programs compiled by vurecomp --vu0 (generated at build time from the
++// user's own PS2_VU0_RECORD capture), used when PS2_VU0_COMPILED=1. They run inside step_pcspin in
++// place of step_exact and hand back to it at spin heads, the stretch budget, unsupported pairs and jumps.
++std::unordered_map<std::uint64_t, Vu0ProgramFn> g_vu0_programs;
++Vu0ProgramFn g_vu0_fn = nullptr;
++std::uint64_t g_vu0_compiled_pairs = 0, g_vu0_compiled_calls = 0;
++bool vu0_compiled_on() {
++    static const bool on = [] {
++        const char *e = std::getenv("PS2_VU0_COMPILED");
++        return e && e[0] == '1';
++    }();
++    return on;
++}
++Vu0ProgramFn vu0_lookup(std::uint32_t address) {
++    static std::uint32_t gen = 0;
++    static std::unordered_map<std::uint32_t, Vu0ProgramFn> cache;
++    if (gen != g_generation[0]) { gen = g_generation[0]; cache.clear(); }
++    const auto it = cache.find(address);
++    if (it != cache.end()) return it->second;
++    const std::vector<std::uint32_t> pcs = reachable(g_vu0_code, 4095u, address);
++    const auto p = g_vu0_programs.find(program_key(g_vu0_code, pcs, address));
++    return cache[address] = p == g_vu0_programs.end() ? nullptr : p->second;
++}
++
+ bool step_pcspin(std::uint32_t budget, std::uint32_t chunk) {
+     Vu0Regs &r = *g_vu0_run.u.regs;
+     static std::uint64_t seen = ~0ull;
+@@ -1528,11 +1555,33 @@ bool step_pcspin(std::uint32_t budget, std::uint32_t chunk) {
+             x.lo_pc = pc;
+             std::memcpy(&g_vu0_spin.regs, &r, kVu0RegBytes);
+         }
+-        const bool ended = step_exact(x, std::min(chunk_left, budget - done));
+-        const std::uint32_t n = x.steps;
++        bool ended = false;
++        const std::uint32_t want = std::min(chunk_left, budget - done);
++        std::uint32_t n = 0;
++        if (g_vu0_fn && !x.ending && x.npc == ((x.pc + 8u) & 4095u)) {
++            const std::uint32_t t0 = x.pipe.t;
++            const std::uint64_t res = g_vu0_fn(r, g_vu0_mem, x.pipe, x.pc, t0 + want, g_vu0_heads);
++            n = x.pipe.t - t0;
++            if (n && !(res & kVu0NotRun)) {
++                ++g_vu0_compiled_calls;
++                g_vu0_compiled_pairs += n;
++                if (res & kVu0Ended) ended = true;
++                else {
++                    x.pc = static_cast<std::uint32_t>(res) & 0xFFFFu;
++                    x.npc = static_cast<std::uint32_t>(res >> 16) & 0xFFFFu;
++                    x.ending = (res & kVu0Ending) != 0;
++                    x.view = BranchView{};
++                    x.lo_pc = std::min(x.lo_pc, x.pc);
++                }
++            } else n = 0;
++        }
++        if (!n) {
++            ended = step_exact(x, want);
++            n = x.steps;
++        }
+         done += n;
+         chunk_work += n;
+-        chunk_left -= n;
++        chunk_left = n >= chunk_left ? 0 : chunk_left - n;
+         if (ended) {
+             g_vu0_work_pairs += chunk_work;
+             return true;
+@@ -1625,6 +1674,7 @@ void run(int n, std::uint32_t address) {
+         vu0_finish();
+         start_exact(g_vu0_run, 0, address);
+         g_vu0_spin.blocked = false;
++        g_vu0_fn = vu0_compiled_on() && vu0_pcspin_on() && vu0_spin_on() && !vu0_spin_mem() ? vu0_lookup(address & 4095u) : nullptr;
+         if (g_prof_window) ++g_vu0_by_addr[address & 4095u].calls;
+         // deadlocked-recomp 0017: PS2_VU0_RECORD=DIR saves each distinct VU0 program (4 KB micro memory,
+         // named KEY_ENTRY.bin like the VU1 recordings) for offline compilation.
+@@ -1679,6 +1729,15 @@ void vcallms(Cpu &, std::uint32_t address) { vu::run(0, address); }
+ }
+ 
+ __attribute__((weak)) void register_generated_vu() {}
++__attribute__((weak)) void register_generated_vu0() {}
++
++namespace ps2::vu {
++void register_vu0_programs(const Vu0Program *programs, std::uint32_t count) {
++    for (std::uint32_t i = 0; i < count; ++i)
++        if (programs[i].function) g_vu0_programs[programs[i].key] = programs[i].function;
++    if (count && programs[0].function) std::fprintf(stderr, "[vu0] %u compiled VU0 programs registered\n", count);
++}
++}
+ 
+ namespace ps2::vu {
+ 

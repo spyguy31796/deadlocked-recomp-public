@@ -1,0 +1,56 @@
+deadlocked-recomp (diag, on top of 0029): compiled vs exact VU0 pairs and step_pcspin time under PS2_VU1_PROF.
+diff --git a/runtime/src/vu_micro.cpp b/runtime/src/vu_micro.cpp
+index 64ca68b..ebec2d4 100644
+--- a/runtime/src/vu_micro.cpp
++++ b/runtime/src/vu_micro.cpp
+@@ -1028,7 +1028,7 @@ void interpret(int unit, std::uint32_t pc) {
+     flush_kick();
+ }
+ // deadlocked-recomp 0029 (diag): cycles inside compiled VU0 code, and a TSC/clock pair for the rate.
+-std::uint64_t g_vu0_fn_tsc = 0, g_vu0_tsc_k0 = 0;
++std::uint64_t g_vu0_fn_tsc = 0, g_vu0_tsc_k0 = 0, g_vu0_win_cpairs = 0, g_vu0_win_epairs = 0, g_vu0_win_ecalls = 0, g_vu0_win_ccalls = 0, g_vu0_pcspin_tsc = 0;
+ std::chrono::steady_clock::time_point g_vu0_tsc_c0;
+ 
+ // deadlocked-recomp: PS2_VU1_PROF=FROM,COUNT times every VU1 program call in frames [FROM, FROM+COUNT)
+@@ -1081,6 +1081,8 @@ struct Prof {
+         {
+             const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_vu0_tsc_c0).count();
+             const double ghz = sec > 0 ? double(__builtin_readcyclecounter() - g_vu0_tsc_k0) / sec / 1e9 : 0;
++            std::fprintf(stderr, "[vu1-prof] VU0 per frame: compiled %.0f pairs in %.0f calls, exact %.0f pairs in %.0f calls; step_pcspin %.2f ms\n",
++                         g_vu0_win_cpairs / frames, g_vu0_win_ccalls / frames, g_vu0_win_epairs / frames, g_vu0_win_ecalls / frames, ghz > 0 ? g_vu0_pcspin_tsc / ghz / 1e6 / frames : 0.0);
+             std::fprintf(stderr, "[vu1-prof] VU0 compiled code: %.0f Mcycles/frame (TSC %.2f GHz => %.2f ms/frame)\n", g_vu0_fn_tsc / 1e6 / frames, ghz, ghz > 0 ? g_vu0_fn_tsc / ghz / 1e6 / frames : 0.0);
+         }
+         std::fprintf(stderr, "[vu1-prof] VU0 compiled: %llu calls, %llu pairs total%s\n", (unsigned long long)g_vu0_compiled_calls,
+@@ -1124,7 +1126,7 @@ void run_entry(int unit, std::uint32_t pc) {
+         p.started = true;
+         p.t0 = std::chrono::steady_clock::now();
+         g_prof_window = true;
+-        g_vu0_fn_tsc = 0; g_vu0_tsc_k0 = __builtin_readcyclecounter(); g_vu0_tsc_c0 = std::chrono::steady_clock::now(); p.work0 = g_vu0_work_pairs; p.spin0 = g_vu0_spin_pairs; p.skip0 = g_vu0_skipped_syncs;
++        g_vu0_fn_tsc = g_vu0_win_cpairs = g_vu0_win_epairs = g_vu0_win_ecalls = g_vu0_win_ccalls = g_vu0_pcspin_tsc = 0; g_vu0_tsc_k0 = __builtin_readcyclecounter(); g_vu0_tsc_c0 = std::chrono::steady_clock::now(); p.work0 = g_vu0_work_pairs; p.spin0 = g_vu0_spin_pairs; p.skip0 = g_vu0_skipped_syncs;
+         for (int i = 0; i < 3; ++i) p.waited0[i] = gs::queue::waited_ms(static_cast<gs::queue::Role>(i));
+         std::fprintf(stderr, "[vu1-prof] first call in window at frame %llu\n", (unsigned long long)frame);
+         std::atexit([] { vu1prof::Prof &q = vu1prof::prof(); if (!q.done) q.report(ps2::frame_count()); });
+@@ -1654,7 +1656,8 @@ bool step_pcspin(std::uint32_t budget, std::uint32_t chunk) {
+         if (!n) {
+             ended = step_exact(x, want);
+             n = x.steps;
+-        }
++            g_vu0_win_epairs += n; ++g_vu0_win_ecalls;
++        } else { g_vu0_win_cpairs += n; ++g_vu0_win_ccalls; }
+         done += n;
+         chunk_work += n;
+         chunk_left = n >= chunk_left ? 0 : chunk_left - n;
+@@ -1691,7 +1694,12 @@ bool step_checked(std::uint32_t budget, std::uint32_t chunk) {
+     return ended;
+ }
+ bool step_checked_inner(std::uint32_t budget, std::uint32_t chunk) {
+-    if (vu0_spin_on() && !vu0_spin_mem() && vu0_pcspin_on()) return step_pcspin(budget, chunk);
++    if (vu0_spin_on() && !vu0_spin_mem() && vu0_pcspin_on()) {
++        const std::uint64_t k = __builtin_readcyclecounter();
++        const bool done = step_pcspin(budget, chunk);
++        g_vu0_pcspin_tsc += __builtin_readcyclecounter() - k;
++        return done;
++    }
+     Vu0Regs &r = *g_vu0_run.u.regs;
+     for (std::uint32_t done = 0; done < budget;) {
+         const std::uint32_t n = std::min(chunk, budget - done);

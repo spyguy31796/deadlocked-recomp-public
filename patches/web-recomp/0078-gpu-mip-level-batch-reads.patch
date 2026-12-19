@@ -1,0 +1,97 @@
+diff --git a/runtime/src/gs/gpu/gpu.cpp b/runtime/src/gs/gpu/gpu.cpp
+--- a/runtime/src/gs/gpu/gpu.cpp
++++ b/runtime/src/gs/gpu/gpu.cpp
+@@ -181,6 +181,8 @@
+     std::uint32_t flags = 0;
+     std::uint64_t key = 0;
+     Range tex;
++    Range mip[6]; // deadlocked-recomp 0078: mip levels 1..MXL read by the draw (MIPTBP1/2)
++    int mips = 0;
+ } g_setup_cache;
+ 
+ struct PreOp {
+@@ -200,6 +202,20 @@
+ // Uploads and CLUT loads run before the pending primitive batch unless they touch memory it reads or writes.
+ std::vector<PreOp> g_pre;
+ std::vector<Range> g_batch_reads;
++// deadlocked-recomp 0079: pages read by the pending batch (bit p = page p), for batch_conflict.
++std::uint64_t g_read_pages[8] = {};
++bool read_pages_hit(const Range &r) {
++    if (r.lo >= r.hi) return false;
++    const std::uint32_t p0 = static_cast<std::uint32_t>(r.lo >> 13) & 511u, p1 = static_cast<std::uint32_t>((r.hi - 1) >> 13);
++    if (p1 < static_cast<std::uint32_t>(r.lo >> 13) || p1 - static_cast<std::uint32_t>(r.lo >> 13) >= 511u) {
++        for (std::uint64_t w : g_read_pages) if (w) return true;
++        return false;
++    }
++    for (std::uint32_t p = p0;; p = (p + 1) & 511u) {
++        if ((g_read_pages[p >> 6] >> (p & 63u)) & 1u) return true;
++        if (p == (p1 & 511u)) return false;
++    }
++}
+ 
+ int g_tiles_per_row = 128;
+ std::vector<std::uint32_t> g_tile_count(128 * 128), g_tile_fill(128 * 128);
+@@ -732,6 +748,7 @@
+     b.setups.clear();
+     b.boxes.clear();
+     g_batch_reads.clear();
++    std::fill(std::begin(g_read_pages), std::end(g_read_pages), 0ull);
+     b.key = ~0ull;
+     b.minx = b.miny = 1 << 30;
+     b.maxx = b.maxy = -1;
+@@ -755,8 +772,9 @@
+     if (b.fb_range.overlaps(r.lo, r.hi)) return true;
+     if (b.zte && b.z_range.overlaps(r.lo, r.hi)) return true;
+     if (!clut)
+-        for (const Range &t : g_batch_reads)
+-            if (t.overlaps(r.lo, r.hi)) return true;
++        if (read_pages_hit(r)) // page prefilter; the exact byte-range check keeps pre-0078 conflict granularity
++            for (const Range &t : g_batch_reads)
++                if (t.overlaps(r.lo, r.hi)) return true;
+     return false;
+ }
+ 
+@@ -1498,6 +1516,21 @@
+             const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
+             const int tex_w = std::max(1 << tw, static_cast<int>(w[18] >> 16) + 1), tex_h = std::max(1 << th, static_cast<int>(w[19] >> 16) + 1);
+             cache.tex = region(w[12], w[13], w[14], 0, 0, tex_w - 1, tex_h - 1);
++            // deadlocked-recomp 0078: the levels above 0 are texture reads too. Without them in g_batch_reads an
++            // upload into a mip level was hoisted ahead of pending draws that sample it (queue_pre runs pre-ops before
++            // the whole batch), so output depended on where batches happened to split.
++            cache.mips = 0;
++            static const bool all_mips = std::getenv("PS2_GPU_ALLMIPS") != nullptr;
++            const std::uint32_t mxl = (w[25] >> 1) & 7u;
++            if (!(w[25] & 1u) || (w[25] >> 16) != 0) // not (LCM=1 with K=0): LOD can leave level 0
++                for (std::uint32_t l = 1; l <= std::min<std::uint32_t>(mxl, 6u); ++l) {
++                    const std::uint32_t m = w[25 + l];
++                    const Range mr = region(m & 0x3FFFu, (m >> 16) & 0x3Fu, w[14], 0, 0, std::max(1, (1 << tw) >> l) - 1, std::max(1, (1 << th) >> l) - 1);
++                    // A level inside level 0's range is covered by cache.tex already (one range check, as before 0078).
++                    if (all_mips || mr.lo < cache.tex.lo || mr.hi > cache.tex.hi) cache.mip[cache.mips++] = mr;
++                }
++        } else {
++            cache.mips = 0;
+         }
+     }
+     const std::uint32_t *setup = cache.setup;
+@@ -1641,11 +1674,17 @@
+         b.setups.insert(b.setups.end(), setup, setup + kSetupWords);
+     }
+     if (flags & 2u) {
+-        if (g_batch_reads.empty() || g_batch_reads.back().lo != tex.lo || g_batch_reads.back().hi != tex.hi) {
++        const auto add_read = [](const Range &r) {
++            if (!g_batch_reads.empty() && g_batch_reads.back().lo == r.lo && g_batch_reads.back().hi == r.hi) return;
+             bool known = false;
+-            for (const Range &t : g_batch_reads) known = known || (t.lo <= tex.lo && tex.hi <= t.hi);
+-            if (!known) g_batch_reads.push_back(tex);
+-        }
++            for (const Range &t : g_batch_reads) known = known || (t.lo <= r.lo && r.hi <= t.hi);
++            if (!known) g_batch_reads.push_back(r);
++            // Every page the range touches, including a partial last page when r.lo is not page aligned.
++            if (r.lo < r.hi)
++                for (std::uint64_t q = r.lo >> 13, q1 = std::min<std::uint64_t>((r.hi - 1) >> 13, (r.lo >> 13) + 511); q <= q1; ++q) { const std::uint32_t p = static_cast<std::uint32_t>(q) & 511u; g_read_pages[p >> 6] |= 1ull << (p & 63u); }
++        };
++        add_read(tex);
++        for (int l = 0; l < cache.mips; ++l) add_read(cache.mip[l]);
+     }
+     rec[0] = setup_index;
+     rec[2] = static_cast<std::uint32_t>(minx) | (static_cast<std::uint32_t>(miny) << 16);

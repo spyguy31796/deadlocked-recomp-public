@@ -1,0 +1,47 @@
+diff --git a/runtime/src/vu_micro.cpp b/runtime/src/vu_micro.cpp
+index a8d1548..e27d43f 100644
+--- a/runtime/src/vu_micro.cpp
++++ b/runtime/src/vu_micro.cpp
+@@ -1580,6 +1580,24 @@ __attribute__((always_inline)) inline bool vu0_regs_same(const Vu0Regs &a, const
+     return (d[0] | d[1]) == 0;
+ }
+ 
++// deadlocked-recomp 0068 (option 2, step 1): after a working stretch (the EE's hand-off woke VU0 and it ran to its
++// next poll head) the registers almost always differ, and the bytes that differ are ACC/VI/Q/P/I/R/flags at the tail.
++// Same answer as vu0_regs_same, but those 80 bytes are compared first and decide most calls alone.
++__attribute__((always_inline)) inline bool vu0_regs_same_after_work(const Vu0Regs &a, const Vu0Regs &b) {
++    typedef std::uint64_t u64x2 __attribute__((vector_size(16)));
++    const auto *pa = reinterpret_cast<const unsigned char *>(&a);
++    const auto *pb = reinterpret_cast<const unsigned char *>(&b);
++    u64x2 d = {0, 0};
++    for (std::size_t o = 512; o < kVu0RegBytes; o += 16) {
++        u64x2 x, y;
++        std::memcpy(&x, pa + o, 16);
++        std::memcpy(&y, pb + o, 16);
++        d |= x ^ y;
++    }
++    if (__builtin_expect((d[0] | d[1]) != 0, 1)) return false;
++    return vu0_regs_same(a, b);
++}
++
+ std::uint32_t vu0_chunk() {
+     static const std::uint32_t n = [] { const char *e = std::getenv("PS2_VU0_CHUNK"); return e ? std::max(1u, static_cast<std::uint32_t>(std::atoi(e))) : 16u; }();
+     return n;
+@@ -1775,7 +1793,7 @@ bool step_pcspin(std::uint32_t budget, std::uint32_t chunk) {
+             if (vu0_firstpass_on() && !x.ending && x.npc == ((pc + 8u) & 4095u) &&
+                 (!x.view.live || std::memcmp(x.view.before, r.vi, sizeof x.view.before) == 0) && pure_poll(x.u, pc, r.vi, r.vi, c)) {
+                 // As many trips as the proof below takes: 8 pairs, and a pending Q landed (a poll does not read Q).
+-                std::uint32_t trips = (8u + c.len - 1u) / c.len;
++                std::uint32_t trips = c.len >= 8u ? 1u : (8u + c.len - 1u) / c.len;  // 0068: no divide for the usual long trip
+                 if (x.pipe.q_pending && x.pipe.t + trips * c.len < x.pipe.q_ready) trips = (x.pipe.q_ready - x.pipe.t + c.len - 1u) / c.len;
+                 x.pipe.t += trips * c.len;
+                 x.pipe.stalls += trips * c.stalls;
+@@ -1909,7 +1927,7 @@ bool step_pcspin(std::uint32_t budget, std::uint32_t chunk) {
+             g_vu0_work_pairs += chunk_work;
+             return true;
+         }
+-        if (chunk_left == 0 && vu0_regs_same(g_vu0_spin.regs, r)) {
++        if (chunk_left == 0 && vu0_regs_same_after_work(g_vu0_spin.regs, r)) {
+             // A whole stretch changed nothing: learn its loop head and block.
+             const std::uint32_t head = (x.lo_pc >> 3) & 511u;
+             if (!g_vu0_heads[head]) ++g_vu0_heads_learned;

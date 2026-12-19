@@ -1,0 +1,26 @@
+diff --git a/runtime/src/iop/kernel.cpp b/runtime/src/iop/kernel.cpp
+index 9349970..ac7db64 100644
+--- a/runtime/src/iop/kernel.cpp
++++ b/runtime/src/iop/kernel.cpp
+@@ -1,6 +1,7 @@
+ #include "kernel.hpp"
+ 
+ #include "hw.hpp"
++#include <cstdlib>
+ #include "io.hpp"
+ #include "sio2.hpp"
+ #include "spu2.hpp"
+@@ -432,9 +433,13 @@ std::uint32_t alloc(std::uint32_t size, int mode, std::uint32_t at) {
+     }
+     if (!chosen) {
+         std::fprintf(stderr, "[iop] out of memory allocating 0x%X\n", size);
++        if (std::getenv("PS2_IOP_ALLOC_MAP"))  // deadlocked-recomp: show what holds IOP RAM
++            for (const auto &[a, s] : g_used) std::fprintf(stderr, "[iop]   used 0x%06X +0x%06X\n", a, s);
+         return 0;
+     }
+     g_used[chosen] = size;
++    static const bool trace_alloc = std::getenv("PS2_IOP_ALLOC_TRACE") != nullptr;  // deadlocked-recomp
++    if (trace_alloc) std::fprintf(stderr, "[iop] alloc 0x%06X +0x%06X mode %d\n", chosen, size, mode);
+     return chosen;
+ }
+ 

@@ -1,0 +1,384 @@
+diff --git a/recomp/codegen.cpp b/recomp/codegen.cpp
+index b8b531c..95f016c 100644
+--- a/recomp/codegen.cpp
++++ b/recomp/codegen.cpp
+@@ -422,6 +422,14 @@ private:
+ 
+     void simple(const Insn &i) {
+         const std::uint32_t rs = i.rs(), rt = i.rt(), rd = i.rd(), sa = i.sa();
++        // deadlocked-recomp: a VU0 micro program may run alongside the EE (Deadlocked's level code
++        // feeds VU0 through vf registers and polls its results with qmfc2), so register traffic
++        // first lets the running program advance and a macro instruction first lets it end.
++        if ((i.word >> 26) == 0x12u) {
++            const std::uint32_t f = (i.word >> 21) & 31u;
++            if (f == 1u || f == 2u || f == 5u || f == 6u) line("vu0_sync(c);");
++            else if (f >= 16u) line("vu0_macro(c);");
++        } else if ((i.word >> 26) == 0x36u || (i.word >> 26) == 0x3Eu) line("vu0_sync(c);");
+         const std::uint32_t fsf = (i.word >> 21) & 3u, ftf = (i.word >> 23) & 3u;
+         switch (i.op) {
+         case Sll: if (i.word) set_w(rd, std::format("{} << {}", w(rt), sa)); break;
+diff --git a/runtime/include/ps2/generated.hpp b/runtime/include/ps2/generated.hpp
+index dda5337..90ff02d 100644
+--- a/runtime/include/ps2/generated.hpp
++++ b/runtime/include/ps2/generated.hpp
+@@ -91,6 +91,11 @@ void ctc2(Cpu &c, std::uint32_t reg, std::uint32_t value);
+ void vcallms(Cpu &c, std::uint32_t address);
+ bool vu0_busy(Cpu &c);
+ void vu0_wait(Cpu &c);
++// deadlocked-recomp: a VU0 micro program running alongside the EE (vu_micro.cpp)
++extern bool g_vu0_active;
++void vu0_slice(Cpu &c);
++inline void vu0_sync(Cpu &c) { if (g_vu0_active) [[unlikely]] vu0_slice(c); }
++inline void vu0_macro(Cpu &c) { if (g_vu0_active) [[unlikely]] vu0_wait(c); }
+ std::uint8_t *vu0_data();
+ 
+ inline void set32(Reg128 &r, std::uint32_t v) { r.sd[0] = static_cast<std::int32_t>(v); }
+diff --git a/runtime/src/cop.cpp b/runtime/src/cop.cpp
+index 2a99655..66c4d2a 100644
+--- a/runtime/src/cop.cpp
++++ b/runtime/src/cop.cpp
+@@ -1,4 +1,5 @@
+ #include "hw.hpp"
++#include "vu_micro.hpp"
+ #include "ps2/generated.hpp"
+ #include "ps2/system.hpp"
+ 
+@@ -25,9 +26,9 @@ std::uint32_t cfc2(Cpu &c, std::uint32_t reg) {
+     case 20: return v.r;
+     case 21: return v.i;
+     case 22: return v.q;
+-    case 26: return v.tpc;
++    case 26: return g_vu0_active ? vu::vu0_pc() : v.tpc;
+     case 27: return v.cmsar0;
+-    case 29: return 0;
++    case 29: vu0_sync(c); return g_vu0_active ? 1u : 0u;  // VPU-STAT VBS0
+     default:
+         std::fprintf(stderr, "[vu0] cfc2 %u\n", reg);
+         return 0;
+@@ -54,8 +55,8 @@ void ctc2(Cpu &c, std::uint32_t reg, std::uint32_t value) {
+     }
+ }
+ 
+-bool vu0_busy(Cpu &) { return false; }
+-void vu0_wait(Cpu &) {}
++bool vu0_busy(Cpu &c) { vu0_sync(c); return g_vu0_active; }
++void vu0_wait(Cpu &) { vu::vu0_finish(); }
+ std::uint8_t *vu0_data() { return g_vu0_mem; }
+ 
+ bool cpcond0(Cpu &) { return true; }
+diff --git a/runtime/src/interp.cpp b/runtime/src/interp.cpp
+index 8c3e021..a2c5377 100644
+--- a/runtime/src/interp.cpp
++++ b/runtime/src/interp.cpp
+@@ -240,15 +240,18 @@ bool simple(Cpu &c, const Insn &i) {
+     case CLe: fpu_compare(c, fp::key(c.f[i.fs()]) <= fp::key(c.f[i.ft()])); break;
+ 
+     case Qmfc2:
++        vu0_sync(c);
+         if (i.word & 1u) vu0_wait(c);
+         if (rt) c.r[rt] = v.vf[i.fs()];
+         break;
+     case Qmtc2:
++        vu0_sync(c);
+         if (i.word & 1u) vu0_wait(c);
+         if (i.fs()) v.vf[i.fs()] = c.r[rt];
+         break;
+-    case Cfc2: set_w(c, rt, i.fs() < 16 ? v.vi[i.fs()] : cfc2(c, i.fs())); break;
++    case Cfc2: vu0_sync(c); set_w(c, rt, i.fs() < 16 ? v.vi[i.fs()] : cfc2(c, i.fs())); break;
+     case Ctc2:
++        vu0_sync(c);
+         if (i.fs() < 16) vu::set_vi(v, i.fs(), w(c, rt));
+         else ctc2(c, i.fs(), w(c, rt));
+         break;
+diff --git a/runtime/src/vu_micro.cpp b/runtime/src/vu_micro.cpp
+index c460a84..a6c5e9c 100644
+--- a/runtime/src/vu_micro.cpp
++++ b/runtime/src/vu_micro.cpp
+@@ -11,7 +11,9 @@
+ 
+ #include "ps2/state.hpp"
+ 
++#include <algorithm>
+ #include <atomic>
++#include <cstddef>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -22,6 +24,10 @@
+ #include <unordered_map>
+ #include <unordered_set>
+ 
++namespace ps2 {
++extern bool g_vu0_active;  // deadlocked-recomp: generated.hpp
++}
++
+ namespace ps2::vu {
+ 
+ namespace {
+@@ -708,6 +714,7 @@ void lower(Unit &u, std::uint32_t w, std::uint32_t pc, std::uint32_t &npc, bool
+ }
+ 
+ void reset() {
++    ps2::g_vu0_active = false;  // deadlocked-recomp
+     if (gs::queue::vu_active() && gs::queue::role() != gs::queue::Role::Vu) {
+         gs::queue::vu().post(gs::queue::kVuReset, 0, 0, nullptr, 0);
+         return;
+@@ -1137,73 +1144,205 @@ void run_fast(int n, std::uint32_t address) {
+     std::fprintf(stderr, "[vu%d] program at 0x%04X did not end\n", n, address);
+ }
+ 
+-void run(int n, std::uint32_t address) {
+-    static const bool exact = std::getenv("PS2_VU_EXACT") != nullptr;
+-    if (n == 1 && !exact) {
+-        interpret(n, address);
+-        return;
+-    }
+-    Unit u = unit_of(n);
+-    Vu0Regs &r = *u.regs;
++// deadlocked-recomp: the exact runner's state, kept so a VU0 program can be resumed.
++struct ExactRun {
++    Unit u;
+     vuops::FlagPipe pipe;
+-    pipe.start(r);
+-    u.pipe = &pipe;
+-    std::uint32_t pc = address & u.code_mask, npc = (pc + 8u) & u.code_mask;
++    std::uint32_t pc = 0, npc = 0, address = 0;
+     bool ending = false;
+     BranchView view;
+-    for (std::uint32_t steps = 0; steps < 1'000'000; ++steps) {
++};
++
++void start_exact(ExactRun &x, int n, std::uint32_t address) {
++    x.u = unit_of(n);
++    x.pipe = vuops::FlagPipe{};
++    x.pipe.start(*x.u.regs);
++    x.pc = address & x.u.code_mask;
++    x.npc = (x.pc + 8u) & x.u.code_mask;
++    x.address = address;
++    x.ending = false;
++    x.view = BranchView{};
++}
++
++// Runs up to `budget` instruction pairs; true once the program has ended.
++bool step_exact(ExactRun &x, std::uint32_t budget) {
++    Vu0Regs &r = *x.u.regs;
++    x.u.pipe = &x.pipe;
++    for (std::uint32_t steps = 0; steps < budget; ++steps) {
+         std::uint32_t lo, hi;
+-        std::memcpy(&lo, u.code + pc, 4);
+-        std::memcpy(&hi, u.code + pc + 4, 4);
+-        const std::uint32_t current = pc;
+-        pc = npc;
+-        npc = (npc + 8u) & u.code_mask;
+-        ++pipe.t;
+-        pipe.stalls += stall_of(u, current);
+-        read_q(u, pipe, r, current, hi);
++        std::memcpy(&lo, x.u.code + x.pc, 4);
++        std::memcpy(&hi, x.u.code + x.pc + 4, 4);
++        const std::uint32_t current = x.pc;
++        x.pc = x.npc;
++        x.npc = (x.npc + 8u) & x.u.code_mask;
++        ++x.pipe.t;
++        x.pipe.stalls += stall_of(x.u, current);
++        read_q(x.u, x.pipe, r, current, hi);
+         UpperOut out = upper(r, hi);
+         bool branch = false;
+         std::uint16_t was[16];
+-        view.snapshot(r, was);
+-        view.arm(u);
++        x.view.snapshot(r, was);
++        x.view.arm(x.u);
+         if (hi & 0x80000000u) {
+             r.i = lo;
+         } else {
+-            std::uint32_t target = npc;
+-            lower(u, lo, current, target, branch);
+-            if (branch) npc = target;
++            std::uint32_t target = x.npc;
++            lower(x.u, lo, current, target, branch);
++            if (branch) x.npc = target;
+         }
+-        u.branch_vi = nullptr;
+-        view.commit(was, lo, !(hi & 0x80000000u));
++        x.u.branch_vi = nullptr;
++        x.view.commit(was, lo, !(hi & 0x80000000u));
+         commit(r, out);
+-        if (out.target >= 0 && out.flags) pipe.set_mac(r.mac, r.status);
+-        if (u.fsset >= 0) {
+-            r.status = (r.status & 0x3Fu) | static_cast<std::uint32_t>(u.fsset);
+-            pipe.force_mac(r.mac, r.status);
+-            u.fsset = -1;
++        if (out.target >= 0 && out.flags) x.pipe.set_mac(r.mac, r.status);
++        if (x.u.fsset >= 0) {
++            r.status = (r.status & 0x3Fu) | static_cast<std::uint32_t>(x.u.fsset);
++            x.pipe.force_mac(r.mac, r.status);
++            x.u.fsset = -1;
+         }
+         if (out.has_clip) {
+             r.clip = out.clip;
+-            pipe.set_clip(out.clip, pipe.now());
++            x.pipe.set_clip(out.clip, x.pipe.now());
+         }
+         r.vf[0].d[0] = 0;
+         r.vf[0].w[2] = 0;
+         r.vf[0].w[3] = fp::kOne;
+         r.vi[0] = 0;
+-        if (ending) {
+-            pipe.flush_q(r);
+-            r.tpc = pc;
+-            return;
++        if (x.ending) {
++            x.pipe.flush_q(r);
++            r.tpc = x.pc;
++            return true;
+         }
+-        if (hi & 0x40000000u) ending = true;
++        if (hi & 0x40000000u) x.ending = true;
+     }
+-    std::fprintf(stderr, "[vu%d] program at 0x%04X did not end\n", n, address);
++    return false;
++}
++
++ExactRun g_vu0_run;
++
++// A VU0 program gets this many pairs at its call; one still running then (it waits on the EE,
++// which feeds and polls it through vf and vi registers) continues in slices at the EE's next
++// COP2 register accesses, and to its end at a macro instruction, an interlocked transfer or the
++// next VCALLMS. Real hardware runs the two side by side.
++constexpr std::uint32_t kVu0FirstBudget = 20000u, kVu0Slice = 64u, kVu0Finish = 4'000'000u;
++
++// Spin detection: a stretch of pairs that leaves every VU0 register and VU0 data memory as it was
++// means the program is polling for the EE. VU0 is then "blocked": the EE's COP2 accesses skip
++// stepping it until a VU0 register differs from the blocked snapshot (the EE wrote one), an
++// interlock or VCALLMS finishes it, or kVu0Fallback skipped accesses pass (a handshake through
++// VU0 data memory written by plain EE stores). PS2_VU0_SPIN=0 keeps the old stepping but still
++// counts work vs spin pairs. Stretches are PS2_VU0_CHUNK pairs (default 16); only registers are
++// compared unless PS2_VU0_SPIN_MEM=1 (a stretch that only stores to VU0 memory is then taken for a
++// spin, which at worst delays VU0 until the next register change or the fallback).
++constexpr std::uint32_t kVu0Fallback = 64u;
++constexpr std::size_t kVu0RegBytes = offsetof(Vu0Regs, tpc);
++struct Vu0Spin {
++    bool blocked = false;
++    std::uint32_t skipped = 0;
++    Vu0Regs regs{};
++    std::uint8_t mem[4096];
++};
++Vu0Spin g_vu0_spin;
++
++std::uint32_t vu0_chunk() {
++    static const std::uint32_t n = [] { const char *e = std::getenv("PS2_VU0_CHUNK"); return e ? std::max(1u, static_cast<std::uint32_t>(std::atoi(e))) : 16u; }();
++    return n;
++}
++
++bool vu0_spin_mem() {
++    static const bool on = std::getenv("PS2_VU0_SPIN_MEM") != nullptr;
++    return on;
++}
++
++bool vu0_spin_on() {
++    static const bool on = [] { const char *e = std::getenv("PS2_VU0_SPIN"); return !e || e[0] != '0'; }();
++    return on;
++}
++
++std::uint64_t g_vu0_work_pairs = 0, g_vu0_spin_pairs = 0, g_vu0_skipped_syncs = 0;
++
++// Runs up to `budget` pairs in stretches of at most `chunk`; true once the program has ended.
++// Stops early (false) at the first stretch that changed nothing, and then marks VU0 blocked.
++bool step_checked(std::uint32_t budget, std::uint32_t chunk) {
++    Vu0Regs &r = *g_vu0_run.u.regs;
++    for (std::uint32_t done = 0; done < budget;) {
++        const std::uint32_t n = std::min(chunk, budget - done);
++        std::memcpy(&g_vu0_spin.regs, &r, kVu0RegBytes);
++        if (vu0_spin_mem()) std::memcpy(g_vu0_spin.mem, g_vu0_mem, sizeof g_vu0_spin.mem);
++        if (step_exact(g_vu0_run, n)) {
++            g_vu0_work_pairs += n;
++            return true;
++        }
++        done += n;
++        if (std::memcmp(&g_vu0_spin.regs, &r, kVu0RegBytes) == 0 && (!vu0_spin_mem() || std::memcmp(g_vu0_spin.mem, g_vu0_mem, sizeof g_vu0_spin.mem) == 0)) {
++            g_vu0_spin_pairs += n;
++            if (vu0_spin_on()) {
++                g_vu0_spin.blocked = true;
++                g_vu0_spin.skipped = 0;
++                return false;
++            }
++        } else {
++            g_vu0_work_pairs += n;
++        }
++    }
++    return false;
++}
++
++void vu0_finish() {
++    if (!ps2::g_vu0_active) return;
++    ps2::g_vu0_active = false;
++    g_vu0_spin.blocked = false;
++    if (!step_exact(g_vu0_run, kVu0Finish))
++        std::fprintf(stderr, "[vu0] program at 0x%04X did not end\n", g_vu0_run.address);
++}
++
++// One slice at an EE COP2 access (see Vu0Spin); true once the program has ended.
++bool vu0_slice_step() {
++    if (g_vu0_spin.blocked) {
++        if (std::memcmp(&g_vu0_spin.regs, g_vu0_run.u.regs, kVu0RegBytes) != 0) g_vu0_spin.blocked = false;
++        else if (++g_vu0_spin.skipped < kVu0Fallback) {
++            ++g_vu0_skipped_syncs;
++            return false;
++        } else g_vu0_spin.blocked = false;
++    }
++    return step_checked(kVu0Slice, vu0_chunk());
++}
++
++std::uint32_t vu0_pc() { return g_vu0_run.pc; }
++
++void run(int n, std::uint32_t address) {
++    static const bool exact = std::getenv("PS2_VU_EXACT") != nullptr;
++    if (n == 1 && !exact) {
++        interpret(n, address);
++        return;
++    }
++    if (n == 0) {
++        vu0_finish();
++        start_exact(g_vu0_run, 0, address);
++        g_vu0_spin.blocked = false;
++        if (!step_checked(kVu0FirstBudget, vu0_chunk())) {
++            ps2::g_vu0_active = true;
++            static bool told = false;
++            if (!told) std::fprintf(stderr, "[vu0] program at 0x%04X runs alongside the EE\n", address);
++            told = true;
++        }
++        return;
++    }
++    ExactRun x;
++    start_exact(x, n, address);
++    if (!step_exact(x, 1'000'000))
++        std::fprintf(stderr, "[vu%d] program at 0x%04X did not end\n", n, address);
+ }
+ 
+ }
+ 
+ namespace ps2 {
+ 
++bool g_vu0_active = false;
++
++void vu0_slice(Cpu &) {
++    if (g_vu0_active && vu::vu0_slice_step()) g_vu0_active = false;
++}
++
+ void vcallms(Cpu &, std::uint32_t address) { vu::run(0, address); }
+ 
+ }
+diff --git a/runtime/src/vu_micro.hpp b/runtime/src/vu_micro.hpp
+index 3143074..ffd4772 100644
+--- a/runtime/src/vu_micro.hpp
++++ b/runtime/src/vu_micro.hpp
+@@ -14,6 +14,9 @@ void state(ps2::state::Stream &s);
+ 
+ void reset();
+ void run(int unit, std::uint32_t address);
++// deadlocked-recomp: VU0 micro programs that outlast a first budget keep running alongside the EE
++void vu0_finish();
++std::uint32_t vu0_pc();
+ std::uint32_t tpc(int unit);
+ void set_tops(int unit, std::uint32_t top, std::uint32_t itop);
+ void code_changed(int unit);

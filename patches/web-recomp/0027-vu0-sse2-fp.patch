@@ -1,0 +1,94 @@
+deadlocked-recomp: replace the double-based SIMD fp ops with SSE2 float lanes plus exact error terms (TwoSum/TwoProduct); same results, 80M lanes tested.
+diff --git a/runtime/include/ps2/vu_ops.hpp b/runtime/include/ps2/vu_ops.hpp
+index 5678323..cac90fe 100644
+--- a/runtime/include/ps2/vu_ops.hpp
++++ b/runtime/include/ps2/vu_ops.hpp
+@@ -439,40 +439,57 @@ PS2_VU_INLINE v4u vmadd(v4u acc, v4u a, v4u b) { return vmaddn(vfix(acc), vfix(a
+ PS2_VU_INLINE v4u vmsub(v4u acc, v4u a, v4u b) { return vmsubn(vfix(acc), vfix(a), vfix(b)); }
+ // deadlocked-recomp 0023: the exact runner's PS2 float rules (fp::, truncating) lane by lane, for
+ // vurecomp --vu0 so compiled VU0 code matches it bit for bit. Operands already went through vfix.
+-// deadlocked-recomp 0024: SIMD versions of fp::add/sub/mul with the same results, lane for lane.
+-// mul: the 24x24-bit product is exact in a double, and fp::mul truncates it to 24 bits, which is
+-// what fp::from_double does. add: fp::add keeps one guard bit, truncating the smaller operand at
+-// half an ulp of the larger one, then truncates the exact sum to 24 bits. Both run in doubles.
+-typedef std::uint64_t v4q __attribute__((vector_size(32)));
+-typedef std::int64_t v4s __attribute__((vector_size(32)));
+-typedef double v4d __attribute__((vector_size(32)));
+-PS2_VU_INLINE v4q vfp_wide(v4u x) {
+-    const v4q q = __builtin_convertvector(x, v4q);
+-    const v4q e = (q >> 23) & 0xFFu;
+-    const v4q sign = (q & 0x80000000u) << 32;
+-    const v4q bits = sign | ((e + 896u) << 52) | ((q & 0x7FFFFFu) << 29);
+-    const v4q zero = (v4q)(e == 0u);
+-    return (bits & ~zero) | (sign & zero);
+-}
+-PS2_VU_INLINE v4u vfp_narrow(v4q bits) {
+-    const v4q sign = (bits >> 32) & 0x80000000u;
+-    const v4s e = (v4s)((bits >> 52) & 0x7FFu) - 896;
+-    const v4q packed = sign | ((v4q)e << 23) | ((bits >> 29) & 0x7FFFFFu);
+-    const v4q over = (v4q)(e > 255), under = (v4q)(e <= 0);
+-    const v4q r = (packed & ~(over | under)) | ((sign | 0x7FFFFFFFu) & over) | (sign & under);
+-    return __builtin_convertvector(r, v4u);
+-}
+-PS2_VU_INLINE v4u vmulf(v4u a, v4u b) { return vfp_narrow((v4q)((v4d)vfp_wide(a) * (v4d)vfp_wide(b))); }
++// deadlocked-recomp 0027: fp::add/sub/mul in plain SSE2 float lanes with the same results.
++// Host float rounds to nearest; the exact rounding error (TwoSum / Dekker TwoProduct) tells
++// whether that rounded away from zero, in which case the truncated result is one ulp lower.
++// fp::add first truncates the smaller operand at half an ulp of the larger (one guard bit).
++// Lanes with exponent-255 inputs, or results near overflow or underflow, take the scalar path.
++PS2_VU_INLINE bool vfp_any(v4i m) { return (m[0] | m[1] | m[2] | m[3]) != 0; }
++PS2_VU_INLINE v4u vfp_flush(v4u x) { return x & ((v4u)((x & 0x7F800000u) != 0u) | 0x80000000u); }
++PS2_VU_INLINE v4u vfp_trunc(v4f p, v4f e) {
++    // p rounded away from zero when e is nonzero with the opposite sign
++    const v4u pu = (v4u)p, eu = (v4u)e;
++    const v4u away = (v4u)(((pu ^ eu) & 0x80000000u) != 0u) & (v4u)((eu & 0x7FFFFFFFu) != 0u);
++    v4u r = pu + away;  // away is all-ones, so this subtracts one from the magnitude bits
++    return vfp_flush(r);
++}
++PS2_VU_INLINE bool vfp_odd(v4u a, v4u b, v4f p) {
++    const v4u ea = a & 0x7F800000u, eb = b & 0x7F800000u, ep = (v4u)p & 0x7F800000u;
++    return vfp_any((v4i)(ea == 0x7F800000u) | (v4i)(eb == 0x7F800000u) | (v4i)(ep >= 0x7E800000u) |
++                   ((v4i)(ep < 0x0C800000u) & (v4i)(((v4u)p & 0x7FFFFFFFu) != 0u)));
++}
++PS2_VU_INLINE v4u vmulf(v4u a, v4u b) {
++    a = vfp_flush(a);
++    b = vfp_flush(b);
++    const v4f fa = (v4f)a, fb = (v4f)b;
++    const v4f p = fa * fb;
++    if (vfp_odd(a, b, p) || vfp_any((v4i)(((a | b) & 0x7F800000u) < 0x0C800000u) & (v4i)(((a & b) & 0x7FFFFFFFu) != 0u)))
++        return v4u{fp::mul(a[0], b[0]), fp::mul(a[1], b[1]), fp::mul(a[2], b[2]), fp::mul(a[3], b[3])};
++    const v4f ah = (v4f)(a & 0xFFFFF000u), bh = (v4f)(b & 0xFFFFF000u);
++    const v4f al = fa - ah, bl = fb - bh;
++    const v4f e = (((ah * bh - p) + ah * bl) + al * bh) + al * bl;
++    return vfp_trunc(p, e);
++}
+ PS2_VU_INLINE v4u vaddf(v4u a, v4u b) {
+-    const v4u ea = (a >> 23) & 0xFFu, eb = (b >> 23) & 0xFFu;
+-    const v4u aa = (a & 0x7FFFFFFFu) & (v4u)(ea != 0u), ba = (b & 0x7FFFFFFFu) & (v4u)(eb != 0u);
++    a = vfp_flush(a);
++    b = vfp_flush(b);
++    const v4i aa = (v4i)(a & 0x7FFFFFFFu), ba = (v4i)(b & 0x7FFFFFFFu);
+     const v4u swap = (v4u)(ba > aa);
+     const v4u big = (b & swap) | (a & ~swap), small = (a & swap) | (b & ~swap);
+-    const v4u diff = ((eb & swap) | (ea & ~swap)) - ((ea & swap) | (eb & ~swap));
+-    const v4q drop = __builtin_convertvector(diff, v4q) + 28u;
+-    const v4q keep = (v4q)(drop < 53u) & (~(v4q){0, 0, 0, 0} << (drop & 63u));
+-    const v4q bq = vfp_wide(small) & (keep | 0x8000000000000000ull);
+-    return vfp_narrow((v4q)((v4d)vfp_wide(big) + (v4d)bq));
++    const v4i diff = (v4i)((big >> 23) & 0xFFu) - (v4i)((small >> 23) & 0xFFu);
++    // clear diff-1 low bits of the smaller operand (all of it from diff 25 on, keeping the sign)
++    const v4i sh = diff - 1;
++    const v4i low = __builtin_convertvector((v4f)(v4u)((sh + 127) << 23), v4i) - 1;  // 2^sh - 1
++    const v4i lowc = (low & (v4i)(sh > 0) & (v4i)(sh < 24)) | (v4i)(sh >= 24);
++    const v4u sq = (small & ~(v4u)lowc & ~((v4u)(sh >= 24) & 0x7FFFFFFFu)) | (small & 0x80000000u);
++    const v4u bq = (v4u)(sh >= 24) & 0x80000000u & small;
++    const v4u smallq = (sq & ~(v4u)(sh >= 24)) | bq;
++    const v4f x = (v4f)big, y = (v4f)smallq;
++    const v4f s = x + y;
++    if (vfp_odd(a, b, s)) return v4u{fp::add(a[0], b[0]), fp::add(a[1], b[1]), fp::add(a[2], b[2]), fp::add(a[3], b[3])};
++    const v4f yv = s - x;
++    const v4f e = (x - (s - yv)) + (y - yv);
++    return vfp_trunc(s, e);
+ }
+ PS2_VU_INLINE v4u vsubf(v4u a, v4u b) { return vaddf(a, b ^ 0x80000000u); }
+ PS2_VU_INLINE std::uint32_t xadd(std::uint32_t a, std::uint32_t b) { return fp::add(a, b); }

@@ -1,0 +1,152 @@
+deadlocked-recomp: PC-based VU0 spin detection (learned poll-loop heads; block after one loop trip of >= 8 pairs with no Q still landing). PS2_VU0_PCSPIN=0 disables.
+--- a/runtime/src/vu_micro.cpp
++++ b/runtime/src/vu_micro.cpp
+@@ -1031,8 +1031,9 @@
+ // deadlocked-recomp: PS2_VU1_PROF=FROM,COUNT times every VU1 program call in frames [FROM, FROM+COUNT)
+ // and prints the VU1 share of wall time plus the busiest programs (entry address, calls, ms).
+ // deadlocked-recomp 0004 spin-detection counters (defined below)
+-extern std::uint64_t g_vu0_work_pairs, g_vu0_spin_pairs, g_vu0_skipped_syncs;
++extern std::uint64_t g_vu0_work_pairs, g_vu0_spin_pairs, g_vu0_skipped_syncs, g_vu0_head_spins, g_vu0_heads_learned;
+ bool vu0_spin_on();
++bool vu0_pcspin_on();
+ 
+ namespace vu1prof {
+ struct Stat { std::uint64_t calls = 0, ns = 0, steps = 0, kick_ns = 0, kick_qw = 0, kicks = 0; };
+@@ -1067,6 +1068,8 @@
+                      (g_vu0_work_pairs - work0) / frames, (g_vu0_spin_pairs - spin0) / frames,
+                      100.0 * (g_vu0_spin_pairs - spin0) / std::max<double>(1.0, double(g_vu0_work_pairs - work0 + g_vu0_spin_pairs - spin0)),
+                      (g_vu0_skipped_syncs - skip0) / frames, vu0_spin_on() ? "on" : "off (PS2_VU0_SPIN=0)");
++        std::fprintf(stderr, "[vu1-prof] VU0 PC spin heads: %llu learned, %llu head spins total%s\n", (unsigned long long)g_vu0_heads_learned,
++                     (unsigned long long)g_vu0_head_spins, vu0_pcspin_on() ? "" : " (off, PS2_VU0_PCSPIN=0)");
+         std::vector<std::pair<std::uint32_t, Stat>> v(by_pc.begin(), by_pc.end());
+         std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second.ns > b.second.ns; });
+         for (std::size_t i = 0; i < v.size() && i < 20; ++i)
+@@ -1336,6 +1339,9 @@
+     std::uint32_t pc = 0, npc = 0, address = 0;
+     bool ending = false;
+     BranchView view;
++    // deadlocked-recomp 0015: optional stop at learned VU0 spin heads, and what the last step_exact did.
++    const std::uint8_t *heads = nullptr;
++    std::uint32_t steps = 0, lo_pc = 0;
+ };
+ 
+ void start_exact(ExactRun &x, int n, std::uint32_t address) {
+@@ -1354,6 +1360,11 @@
+     Vu0Regs &r = *x.u.regs;
+     x.u.pipe = &x.pipe;
+     for (std::uint32_t steps = 0; steps < budget; ++steps) {
++        x.steps = steps;
++        if (x.heads) {
++            if (steps && x.heads[(x.pc >> 3) & 511u]) return false;
++            x.lo_pc = std::min(x.lo_pc, x.pc);
++        }
+         std::uint32_t lo, hi;
+         std::memcpy(&lo, x.u.code + x.pc, 4);
+         std::memcpy(&hi, x.u.code + x.pc + 4, 4);
+@@ -1395,10 +1406,12 @@
+         if (x.ending) {
+             x.pipe.flush_q(r);
+             r.tpc = x.pc;
++            x.steps = steps + 1;
+             return true;
+         }
+         if (hi & 0x40000000u) x.ending = true;
+     }
++    x.steps = budget;
+     return false;
+ }
+ 
+@@ -1445,9 +1458,93 @@
+ 
+ std::uint64_t g_vu0_work_pairs = 0, g_vu0_spin_pairs = 0, g_vu0_skipped_syncs = 0;
+ 
++// deadlocked-recomp 0015: PC-based spin detection. A stretch found to be a spin teaches its lowest
++// PC (the poll loop's head). Later, the exact runner stops at known heads, and every arrival at one
++// head compares the registers with the previous arrival at the same head: no change across one loop
++// trip is a spin (registers only, as for stretches), so VU0 blocks after one trip instead of a whole stretch.
++// Stretches are still checked to learn new heads. PS2_VU0_PCSPIN=0 turns it off.
++bool vu0_pcspin_on() {
++    static const bool on = [] { const char *e = std::getenv("PS2_VU0_PCSPIN"); return !e || e[0] != '0'; }();
++    return on;
++}
++std::uint8_t g_vu0_heads[512];
++struct Vu0Head {
++    std::uint32_t pc = ~0u, at = 0;
++    Vu0Regs regs{};
++};
++Vu0Head g_vu0_head;
++std::uint64_t g_vu0_head_spins = 0, g_vu0_heads_learned = 0;
++
++bool step_pcspin(std::uint32_t budget, std::uint32_t chunk) {
++    Vu0Regs &r = *g_vu0_run.u.regs;
++    static std::uint64_t seen = ~0ull;
++    if (seen != g_generation[0]) {
++        seen = g_generation[0];
++        std::memset(g_vu0_heads, 0, sizeof g_vu0_heads);
++    }
++    ExactRun &x = g_vu0_run;
++    x.heads = g_vu0_heads;
++    struct Off { ExactRun &x; ~Off() { x.heads = nullptr; } } off{x};
++    g_vu0_head.pc = ~0u;
++    std::uint32_t chunk_left = 0, chunk_work = 0;
++    for (std::uint32_t done = 0; done < budget;) {
++        const std::uint32_t pc = x.pc;
++        if (g_vu0_heads[(pc >> 3) & 511u]) {
++            const bool same = g_vu0_head.pc == pc && std::memcmp(&g_vu0_head.regs, &r, kVu0RegBytes) == 0;
++            // Flag reads see results 4 cycles late and Q lands later: only a trip of at least 8 pairs
++            // with no Q still landing counts, so a poll on a pending flag or Q is not taken for a spin.
++            if (same && done - g_vu0_head.at >= 8u && !(x.pipe.q_pending && x.pipe.t < x.pipe.q_ready)) {
++                const std::uint32_t trip = done - g_vu0_head.at;
++                g_vu0_spin_pairs += trip;
++                if (chunk_work > trip) g_vu0_work_pairs += chunk_work - trip;
++                ++g_vu0_head_spins;
++                std::memcpy(&g_vu0_spin.regs, &r, kVu0RegBytes);
++                g_vu0_spin.blocked = true;
++                g_vu0_spin.skipped = 0;
++                return false;
++            }
++            if (!same) {
++                g_vu0_head.pc = pc;
++                g_vu0_head.at = done;
++                std::memcpy(&g_vu0_head.regs, &r, kVu0RegBytes);
++            }
++        }
++        if (chunk_left == 0) {
++            g_vu0_work_pairs += chunk_work;
++            chunk_left = chunk;
++            chunk_work = 0;
++            x.lo_pc = pc;
++            std::memcpy(&g_vu0_spin.regs, &r, kVu0RegBytes);
++        }
++        const bool ended = step_exact(x, std::min(chunk_left, budget - done));
++        const std::uint32_t n = x.steps;
++        done += n;
++        chunk_work += n;
++        chunk_left -= n;
++        if (ended) {
++            g_vu0_work_pairs += chunk_work;
++            return true;
++        }
++        if (chunk_left == 0 && std::memcmp(&g_vu0_spin.regs, &r, kVu0RegBytes) == 0) {
++            // A whole stretch changed nothing: learn its loop head and block.
++            const std::uint32_t head = (x.lo_pc >> 3) & 511u;
++            if (!g_vu0_heads[head]) ++g_vu0_heads_learned;
++            g_vu0_heads[head] = 1;
++            g_vu0_spin_pairs += chunk_work;
++            chunk_work = 0;
++            g_vu0_spin.blocked = true;
++            g_vu0_spin.skipped = 0;
++            return false;
++        }
++    }
++    g_vu0_work_pairs += chunk_work;
++    return false;
++}
++
+ // Runs up to `budget` pairs in stretches of at most `chunk`; true once the program has ended.
+ // Stops early (false) at the first stretch that changed nothing, and then marks VU0 blocked.
+ bool step_checked(std::uint32_t budget, std::uint32_t chunk) {
++    if (vu0_spin_on() && !vu0_spin_mem() && vu0_pcspin_on()) return step_pcspin(budget, chunk);
+     Vu0Regs &r = *g_vu0_run.u.regs;
+     for (std::uint32_t done = 0; done < budget;) {
+         const std::uint32_t n = std::min(chunk, budget - done);

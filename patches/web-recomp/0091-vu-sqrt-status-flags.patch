@@ -1,0 +1,11 @@
+--- a/runtime/include/ps2/vu.hpp	2026-12-17 20:08:59.892701748 -0800
++++ b/runtime/include/ps2/vu.hpp	2026-12-17 20:08:59.892701748 -0800
+@@ -165,7 +165,7 @@
+     v.q = r.value;
+     v.status = (v.status & ~0x30u) | (r.invalid ? 0x20u : 0u);
+ }
+-inline void sqrt(Vu0Regs &v, std::uint32_t t) { v.q = fp::sqrt(t); }
++inline void sqrt(Vu0Regs &v, std::uint32_t t) { v.q = fp::sqrt(t); const std::uint32_t f = (t & fp::kSign) ? 0x10u : 0u; v.status = (v.status & ~0x30u) | f | (f << 6); }
+ inline void rsqrt(Vu0Regs &v, std::uint32_t s, std::uint32_t t) {
+     const fp::Result r = fp::rsqrt(s, t);
+     v.q = r.value;

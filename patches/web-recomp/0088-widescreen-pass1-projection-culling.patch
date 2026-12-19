@@ -1,0 +1,169 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -44,6 +44,7 @@
+     recomp/r5900.cpp
+     runtime/src/system.cpp
+     runtime/src/input_rec.cpp
++    runtime/src/widescreen.cpp
+     runtime/src/kernel.cpp
+     runtime/src/hw.cpp
+     runtime/src/cop.cpp
+--- a/runtime/src/interp.cpp
++++ b/runtime/src/interp.cpp
+@@ -1,5 +1,6 @@
+ #include "ps2/generated.hpp"
+ #include "ps2/system.hpp"
++#include "ps2/widescreen.hpp"
+ 
+ #include "r5900.hpp"
+ 
+@@ -148,10 +149,10 @@
+     case Sdr: sdr(c.r[rt], addr(c, i)); break;
+     case Swl: swl(c.r[rt], addr(c, i)); break;
+     case Swr: swr(c.r[rt], addr(c, i)); break;
+-    case Lq: ld128(addr(c, i) & ~15u, rt ? c.r[rt] : scratch); break;
++    case Lq: ld128(addr(c, i) & ~15u, rt ? c.r[rt] : scratch); if (ws::g_on) [[unlikely]] ws::interp_load(c, i.pc, i.word); break;
+     case Sq: st128(addr(c, i) & ~15u, c.r[rt]); break;
+     case Lb: { const auto x = ld8(addr(c, i)); if (rt) c.r[rt].sd[0] = static_cast<std::int8_t>(x); break; }
+-    case Lbu: { const auto x = ld8(addr(c, i)); if (rt) c.r[rt].d[0] = x; break; }
++    case Lbu: { const auto x = ld8(addr(c, i)); if (rt) c.r[rt].d[0] = x; if (ws::g_on) [[unlikely]] ws::interp_load(c, i.pc, i.word); break; }
+     case Lh: { const auto x = ld16(addr(c, i)); if (rt) c.r[rt].sd[0] = static_cast<std::int16_t>(x); break; }
+     case Lhu: { const auto x = ld16(addr(c, i)); if (rt) c.r[rt].d[0] = x; break; }
+     case Lw: { const auto x = ld32(addr(c, i)); if (rt) set32(c.r[rt], x); break; }
+@@ -161,7 +162,7 @@
+     case Sh: st16(addr(c, i), static_cast<std::uint16_t>(w(c, rt))); break;
+     case Sw: st32(addr(c, i), w(c, rt)); break;
+     case Sd: st64(addr(c, i), d(c, rt)); break;
+-    case Lwc1: c.f[i.ft()] = ld32(addr(c, i)); break;
++    case Lwc1: c.f[i.ft()] = ld32(addr(c, i)); if (ws::g_on) [[unlikely]] ws::interp_load(c, i.pc, i.word); break;
+     case Swc1: st32(addr(c, i), c.f[i.ft()]); break;
+     case Lqc2: ld128(addr(c, i) & ~15u, i.ft() ? c.vu0.vf[i.ft()] : scratch); break;
+     case Sqc2: st128(addr(c, i) & ~15u, c.vu0.vf[i.ft()]); break;
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -1,3 +1,4 @@
++#include "ps2/widescreen.hpp"
+ #include "dmac.hpp"
+ #include "gs/gif.hpp"
+ #include "vif.hpp"
+@@ -19,6 +20,7 @@
+ #include "ps2/state.hpp"
+ #include "ps2/state_request.hpp"
+ #include "ps2/system.hpp"
++#include "ps2/widescreen.hpp"
+ #include "ps2/video.hpp"
+ 
+ #ifdef __EMSCRIPTEN__
+@@ -450,6 +452,7 @@
+     }
+     store<std::uint32_t>(g_ram + argv + 4 * guest_args.size(), 0);
+     kernel::start_main_thread(entry, 0, static_cast<std::uint32_t>(guest_args.size()), argv);
++    ws::init();  // deadlocked-recomp 0088
+     apply_patches(true);
+     schedule(hw::kEventVblank, frame_cycles(), vblank);
+ }
+--- /dev/null
++++ b/runtime/include/ps2/widescreen.hpp
+@@ -0,0 +1,34 @@
++#pragma once
++
++// deadlocked-recomp 0088: 16:9 widescreen pass 1 (3D projection + edge culling, HUD left stretched).
++// With --widescreen the camera setup function of Ratchet: Deadlocked (SCUS_974.65) reads the horizontal
++// view tangent (camera +0xB0) as tan * 4/3 at the loads that build the projection scale, the frustum
++// culling data and the copied frustum block, so the picture is Hor+ when the 4:3 frame is shown at 16:9.
++// Memory is never written: every other reader (LOD ratio, hoverbike/cutscene FOV writers) keeps the 4:3
++// value, so nothing compounds. The game's own 16:9 flag is read as 0 by that function in this mode so the
++// in-game option cannot apply Vert- on top. Without --widescreen g_on is false and each hook is one
++// predictable branch that returns the loaded value unchanged (no guest-visible change, exact).
++#include "cpu.hpp"
++
++#include <cstdint>
++
++namespace ps2::ws {
++
++extern bool g_on;
++
++std::uint32_t widen_tan(std::uint32_t bits);
++void init();
++void interp_load(Cpu &c, std::uint32_t pc, std::uint32_t word);
++
++inline std::uint32_t hfov(std::uint32_t bits) {
++    if (g_on) [[unlikely]]
++        return widen_tan(bits);
++    return bits;
++}
++inline void hfov_q(Reg128 &r) {
++    if (g_on) [[unlikely]]
++        r.w[0] = widen_tan(r.w[0]);
++}
++inline std::uint64_t game_flag(std::uint64_t v) { return g_on ? 0u : v; }
++
++}  // namespace ps2::ws
+--- /dev/null
++++ b/runtime/src/widescreen.cpp
+@@ -0,0 +1,65 @@
++// deadlocked-recomp 0088: see ps2/widescreen.hpp.
++#include "ps2/widescreen.hpp"
++#include "ps2/memory.hpp"
++#include "ps2/system.hpp"
++
++#include <bit>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++namespace ps2::ws {
++
++bool g_on = false;
++
++namespace {
++
++float g_scale = (16.0f / 9.0f) / (4.0f / 3.0f);
++
++// The camera setup function in the two code layouts of SCUS_974.65: A = the main image (core.elf
++// 0x3F1000 segment, menus and multiplayer), B = the single-player level images at 0x3A0000. Offsets
++// are from the function start and the word is the instruction there, checked before the fix applies.
++struct Site {
++    std::uint32_t offset, word;
++};
++constexpr std::uint32_t kFunctions[2] = {0x00447BA8u, 0x00546B38u};
++constexpr std::uint32_t kHead[2] = {0x27BDFFA0u, 0x27BDFFA0u};  // addiu sp, sp, -0x60
++constexpr Site kSites[] = {
++    {0x098u, 0x904300B3u},  // lbu   v1, 0xB3(v0)  game 16:9 flag -> 0
++    {0x124u, 0xC60D00B0u},  // lwc1  f13, 0xB0(s0) culling (B8)
++    {0x168u, 0xC60100B0u},  // lwc1  f1, 0xB0(s0)  culling (BC)
++    {0x320u, 0x7A0300B0u},  // lq    v1, 0xB0(s0)  frustum block copy, lane 0
++    {0x3E0u, 0xC60400B0u},  // lwc1  f4, 0xB0(s0)  projection x scale
++};
++
++}  // namespace
++
++std::uint32_t widen_tan(std::uint32_t bits) {
++    const float t = std::bit_cast<float>(bits);
++    if (!(t > 0.0f) || !std::isfinite(t)) return bits;
++    return std::bit_cast<std::uint32_t>(t * g_scale);
++}
++
++void init() {
++    const char *off = std::getenv("PS2_WS_FOV");
++    g_on = g_options.widescreen && !(off && std::strcmp(off, "0") == 0);
++    if (g_on) std::fprintf(stderr, "[ws] 16:9 projection and culling hooks on (horizontal tangent x %.4f)\n", static_cast<double>(g_scale));
++}
++
++void interp_load(Cpu &c, std::uint32_t pc, std::uint32_t word) {
++    for (int k = 0; k < 2; ++k) {
++        const std::uint32_t f = kFunctions[k];
++        if (pc < f || pc >= f + 0x400u) continue;
++        for (const Site &s : kSites) {
++            if (pc != f + s.offset || word != s.word || ld32(f) != kHead[k]) continue;
++            const std::uint32_t rt = (word >> 16) & 31u;
++            if (s.offset == 0x098u) { if (rt) c.r[rt].d[0] = 0; }
++            else if (s.offset == 0x320u) { if (rt) c.r[rt].w[0] = widen_tan(c.r[rt].w[0]); }
++            else c.f[rt] = widen_tan(c.f[rt]);
++            return;
++        }
++    }
++}
++
++}  // namespace ps2::ws

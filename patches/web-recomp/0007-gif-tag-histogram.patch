@@ -1,0 +1,58 @@
+deadlocked-recomp diagnostics: PS2_GIF_HIST prints the GIF tag shapes that wrote the most GS registers.
+diff --git a/runtime/src/gs/gif.cpp b/runtime/src/gs/gif.cpp
+index b5e54c8..aa3cf94 100644
+--- a/runtime/src/gs/gif.cpp
++++ b/runtime/src/gs/gif.cpp
+@@ -7,7 +7,10 @@
+ 
+ #include <algorithm>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
++#include <map>
++#include <tuple>
+ #include <vector>
+ 
+ namespace ps2::gif {
+@@ -73,10 +76,23 @@ void walk(Path &p, const std::uint8_t *data, std::uint32_t qwc, Sink &sink) {
+     }
+ }
+ 
++// deadlocked-recomp diagnostics: PS2_GIF_HIST prints, at exit, the GIF tag shapes that wrote the
++// most GS registers (path, FLG, NREG, REGS, PRE/PRIM), to find packets the GS should not see.
++struct TagShape { std::uint64_t tags = 0, writes = 0, nloop_max = 0; };
++std::map<std::tuple<int, std::uint32_t, std::uint32_t, std::uint64_t, std::uint32_t>, TagShape> g_hist;
++bool hist_on() { static const bool on = std::getenv("PS2_GIF_HIST") != nullptr; return on; }
++
+ struct GsSink {
+     int path;
+     void tag(const Path &p, const Reg128 &q) {
+         ++g_tags[path][p.flg];
++        if (hist_on()) [[unlikely]] {
++            const std::uint32_t pre = ((q.d[0] >> 46) & 1u) ? 0x800u | static_cast<std::uint32_t>((q.d[0] >> 47) & 0x7FFu) : 0u;
++            TagShape &t = g_hist[{path, p.flg, p.nreg, p.flg == 2 ? 0 : p.regs, pre}];
++            ++t.tags;
++            t.writes += p.flg == 2 ? 0 : static_cast<std::uint64_t>(p.nloop) * p.nreg;
++            t.nloop_max = std::max<std::uint64_t>(t.nloop_max, p.nloop);
++        }
+         gs::g_state.q = 1.0f;
+         if (((q.d[0] >> 46) & 1u) && p.flg == 0) gs::write(0x00, (q.d[0] >> 47) & 0x7FFu);
+     }
+@@ -274,6 +290,17 @@ void scan_signals(int path, const std::uint8_t *data, std::uint32_t qwc) { scan(
+ bool busy(int path) { return g_paths[path].active; }
+ 
+ void stats() {
++    if (hist_on()) {
++        std::vector<std::pair<std::uint64_t, decltype(g_hist)::const_iterator>> v;
++        for (auto it = g_hist.cbegin(); it != g_hist.cend(); ++it) v.emplace_back(it->second.writes, it);
++        std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
++        for (std::size_t i = 0; i < v.size() && i < 40; ++i) {
++            const auto &[k, t] = *v[i].second;
++            std::fprintf(stderr, "[gif-hist] path %d flg %u nreg %2u regs %016llX pre %03X: tags %llu writes %llu nloop<=%llu\n", std::get<0>(k), std::get<1>(k), std::get<2>(k),
++                         static_cast<unsigned long long>(std::get<3>(k)), std::get<4>(k), static_cast<unsigned long long>(t.tags), static_cast<unsigned long long>(t.writes),
++                         static_cast<unsigned long long>(t.nloop_max));
++        }
++    }
+     for (int p = 1; p < 4; ++p)
+         std::fprintf(stderr, "[gif] path %d tags: packed %llu reglist %llu image %llu\n", p,
+                      static_cast<unsigned long long>(g_tags[p][0]), static_cast<unsigned long long>(g_tags[p][1]),

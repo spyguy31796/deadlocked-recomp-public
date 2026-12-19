@@ -1,0 +1,14 @@
+diff --git a/runtime/src/gs/gs.cpp b/runtime/src/gs/gs.cpp
+--- a/runtime/src/gs/gs.cpp
++++ b/runtime/src/gs/gs.cpp
+@@ -1410,6 +1410,10 @@
+             DownloadKey key;
+             std::memcpy(&key, payload, sizeof key);
+             std::vector<std::uint8_t> fresh(static_cast<std::size_t>(h.arg0) * 16);
++            // deadlocked-recomp 0073: the refresh reads g_memory, so a speculative (async) download of the source range
++            // must be finished first, as kDownload does; else the cache keeps the previous frame's bytes (0070 made the
++            // top-of-memory 8x8-64x64 readbacks async, which showed this as corrupt textures).
++            exact_download();
+             render_read_image(fresh.data(), h.arg0);
+             if (key.buf == g_state.bitbltbuf && key.pos == g_state.trxpos && key.reg == g_state.trxreg) remember(key, fresh.data(), fresh.size());
+             else forget(key);

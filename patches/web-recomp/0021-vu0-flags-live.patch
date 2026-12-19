@@ -1,0 +1,14 @@
+deadlocked-recomp: vurecomp --vu0 keeps every flag update (the EE reads VU0 flags with CFC2).
+diff --git a/recomp/vurecomp.cpp b/recomp/vurecomp.cpp
+index 661f93c..fb688ec 100644
+--- a/recomp/vurecomp.cpp
++++ b/recomp/vurecomp.cpp
+@@ -510,6 +510,8 @@ std::string generate(const Program &p, std::string &name) {
+         any_clip = any_clip || ps2::vu::reads_clip(lo, hi);
+         lowers[pc] = l;
+     }
++    // VU0: the EE reads MAC/status/clip with CFC2 at any time, so every flag update is kept
++    if (g_vu0) any_status = true;
+     std::map<std::uint32_t, bool> live_in;
+     const auto successors = [&](std::uint32_t pc) {
+         std::vector<std::int64_t> s{static_cast<std::int64_t>((pc + 8u) & kMask)};

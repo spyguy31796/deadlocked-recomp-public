@@ -1,0 +1,20 @@
+# Game data and anything derived from it stays outside git.
+private/
+extracted/
+generated/
+disc/
+bios/
+saves/
+build/
+out/
+*.iso
+*.chd
+*.elf
+*.bin
+*.wad
+*.state
+*.ps2
+*.rec
+*.card
+__pycache__/
+*.pyc

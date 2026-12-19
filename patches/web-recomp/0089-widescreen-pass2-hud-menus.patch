@@ -1,0 +1,444 @@
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "ps2/quit.hpp"
+ #include "ps2/system.hpp"
++#include "ps2/widescreen.hpp"
+ 
+ // deadlocked-recomp 0034: Windows window build (SDL2 VC package): SDL_MAIN_HANDLED, no POSIX headers, Win32 WebGPU surface.
+ #define SDL_MAIN_HANDLED
+@@ -392,10 +393,13 @@
+ }
+ 
+ void show_pixels(const std::uint32_t *rgba, std::uint32_t w, std::uint32_t h) {
+-    if (w != g_tex_w || h != g_tex_h) {
++    static bool wide_shown = false;
++    const bool wide = ps2::ws::present_wide();  // deadlocked-recomp 0089: 4:3 pillarbox off-level
++    if (w != g_tex_w || h != g_tex_h || wide != wide_shown) {
+         if (g_texture) SDL_DestroyTexture(g_texture);
+         g_texture = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, static_cast<int>(w), static_cast<int>(h));
+-        SDL_RenderSetLogicalSize(g_renderer, static_cast<int>(w), static_cast<int>(w) * (ps2::g_options.widescreen ? 9 : 3) / (ps2::g_options.widescreen ? 16 : 4));
++        SDL_RenderSetLogicalSize(g_renderer, static_cast<int>(w), static_cast<int>(w) * (wide ? 9 : 3) / (wide ? 16 : 4));
++        wide_shown = wide;
+         g_tex_w = w;
+         g_tex_h = h;
+     }
+--- a/runtime/include/ps2/widescreen.hpp
++++ b/runtime/include/ps2/widescreen.hpp
+@@ -8,10 +8,25 @@
+ // value, so nothing compounds. The game's own 16:9 flag is read as 0 by that function in this mode so the
+ // in-game option cannot apply Vert- on top. Without --widescreen g_on is false and each hook is one
+ // predictable branch that returns the loaded value unchanged (no guest-visible change, exact).
++//
++// deadlocked-recomp 0089: pass 2, HUD proportions. The game's UI system draws the HUD, the in-level pause
++// menu and other 2D screens through one function (single-player level images, 0x005D71A8). Generated code
++// calls hud_enter()/hud_leave() around it; they note the game's display-list write pointer (0x00223790)
++// so the [start, end) span of the list that the UI wrote is known. When the VIF1 DMA later walks a tag in
++// such a span, its GIF data is marked HUD and travels with that mark (VU thread, render thread) to the GS,
++// which draws those primitives squeezed horizontally by 3/4 around the screen centre: 1:1 proportions in
++// the centred 4:3 area of the 16:9 picture. Full-screen primitives (fades, tints) are left as they are.
++// Screens outside the single-player level images (title, main menu, save/load, the multiplayer image) are
++// pre-drawn 2D backdrops sized for 4:3: there the picture is shown 4:3 pillarboxed (black side bars) and the
++// pass-1 tangent widening is not applied, so nothing is stretched. Which image is loaded is read once per
++// vblank from three instruction words of the level image (UI draw head and return, camera setup head).
++// Nothing guest-visible changes; PS2_WS_HUD=0 turns pass 2 off. Without --widescreen nothing is recorded.
+ #include "cpu.hpp"
+ 
+ #include <cstdint>
+ 
++namespace ps2::gs { struct State; struct Vertex; }
++
+ namespace ps2::ws {
+ 
+ extern bool g_on;
+@@ -31,4 +46,36 @@
+ }
+ inline std::uint64_t game_flag(std::uint64_t v) { return g_on ? 0u : v; }
+ 
++// Pass 2 (0089).
++extern bool g_hud;      // --widescreen and not PS2_WS_HUD=0
++extern bool g_dma_hud;  // emulation thread: the VIF1 tag being delivered lies in a UI span
++extern bool g_vif_hud;  // thread that runs VIF1: the data it is processing came from a UI span
++extern bool g_gs_hud;   // render thread: the GIF data being drawn came from a UI span
++
++// Presenter: show this frame 16:9 (true) or 4:3 pillarboxed (false). Any thread.
++bool present_wide();
++// Emulation thread, every vblank: notes whether a single-player level image is loaded.
++void frame_check();
++
++void hud_begin();
++void hud_end();
++bool hud_tag(std::uint32_t tag_address);
++// Squeezes one primitive's vertices (12.4 window coordinates) into out; false = draw it unchanged.
++bool hud_vertices(const gs::State &s, const gs::Vertex *in, gs::Vertex *out, int count);
++// The same squeeze for the SCISSOR rectangle of a squeezed primitive (UI elements clip with it, e.g. the radar).
++std::uint64_t hud_scissor(std::uint64_t frame, std::uint64_t scissor);
++
++inline void hud_enter() {
++    if (g_hud) [[unlikely]]
++        hud_begin();
++}
++inline void hud_leave() {
++    if (g_hud) [[unlikely]]
++        hud_end();
++}
++inline void dma_tag(std::uint32_t tag_address) {
++    if (g_hud) [[unlikely]]
++        g_dma_hud = hud_tag(tag_address);
++}
++
+ }  // namespace ps2::ws
+--- a/runtime/src/dmac.cpp
++++ b/runtime/src/dmac.cpp
+@@ -1,4 +1,5 @@
+ #include "dmac.hpp"
++#include "ps2/widescreen.hpp"
+ 
+ #include "kernel.hpp"
+ 
+@@ -223,7 +224,7 @@
+     return id == 0 || id == 7 || ((c.chcr & 0x80u) && (c.chcr & 0x80000000u));
+ }
+ 
+-void run_chain(int ch) {
++__attribute__((hot)) void run_chain(int ch) {
+     Channel &c = g_ch[ch];
+     const bool mfifo = ch == 1 && mfifo_vif1();
+     if (c.qwc) {
+@@ -301,6 +302,7 @@
+             c.tadr = ring(c.tadr);
+         }
+         c.madr = data;
++        if (ch == 1) ws::dma_tag(tag_at);  // deadlocked-recomp 0089
+         if (ch == 2 && g_starts[2] <= 2) std::fprintf(stderr, "[dma] gif tag id %u qwc %u addr 0x%08X data 0x%08X\n", id, qwc, addr_full, data);
+         static const bool trace_tags = std::getenv("PS2_TRACE_DMA1") != nullptr;
+         if (trace_tags && ch == 1) std::fprintf(stderr, "[dma] ch1 tag at 0x%08X id %u qwc %u irq %d addr 0x%08X next 0x%08X\n", tag_at, id, qwc, irq ? 1 : 0, addr_full, c.tadr);
+--- a/runtime/src/gs/gif.cpp
++++ b/runtime/src/gs/gif.cpp
+@@ -4,6 +4,7 @@
+ #include "queue.hpp"
+ 
+ #include "ps2/state.hpp"
++#include "ps2/widescreen.hpp"
+ 
+ #include <algorithm>
+ #include <cstdio>
+@@ -180,12 +181,14 @@
+ 
+ void out(int path, const std::uint8_t *data, std::uint32_t qwc) {
+     if (!qwc) return;
++    // deadlocked-recomp 0089: PATH2 data from a UI span of the display list carries a HUD mark (bit 8).
++    const int tagged = path | (path == 2 && ws::g_vif_hud ? 0x100 : 0);
+     if (!gs::queue::active()) {
+-        render(path, data, qwc);
++        render(tagged, data, qwc);
+         return;
+     }
+     if (gs::queue::role() != gs::queue::Role::Vu) scan(g_scan[path], data, qwc);
+-    gs::queue::post(gs::queue::kGif, static_cast<std::uint32_t>(path), qwc, data, qwc * 16);
++    gs::queue::post(gs::queue::kGif, static_cast<std::uint32_t>(tagged), qwc, data, qwc * 16);
+ }
+ 
+ // How many of these qwords belong to the packet under way; mid_packet is left set when
+@@ -256,11 +259,14 @@
+ }
+ 
+ void render(int path, const std::uint8_t *data, std::uint32_t qwc) {
++    ws::g_gs_hud = (path & 0x100) != 0;  // deadlocked-recomp 0089
++    path &= 0xFF;
+     GsSink sink{path};
+     walk(g_paths[path], data, qwc, sink);
+ }
+ 
+ void transfer(int path, const std::uint8_t *data, std::uint32_t qwc) {
++    path &= 0xFF;
+     Held &h = g_held;
+     if (!hold_here()) {
+         out(path, data, qwc);
+--- a/runtime/src/gs/gpu/gpu.cpp
++++ b/runtime/src/gs/gpu/gpu.cpp
+@@ -2,6 +2,7 @@
+ #include "texpack.hpp"
+ #include "ps2/system.hpp"
+ #include "ps2/video.hpp"
++#include "ps2/widescreen.hpp"
+ 
+ #include <webgpu/webgpu.h>
+ #ifndef __EMSCRIPTEN__
+@@ -1091,7 +1092,7 @@
+         rd.colorAttachments = &color;
+         WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rd);
+         const float w = static_cast<float>(g_surface_width), h = static_cast<float>(g_surface_height);
+-        const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
++        const float aspect = ws::present_wide() ? 16.0f / 9.0f : 4.0f / 3.0f;  // 0089: 4:3 pillarbox off-level
+         const float vw = std::min(w, h * aspect), vh = vw / aspect;
+         wgpuRenderPassEncoderSetViewport(rp, (w - vw) * 0.5f, (h - vh) * 0.5f, vw, vh, 0.0f, 1.0f);
+         wgpuRenderPassEncoderSetPipeline(rp, g_blit);
+@@ -2047,7 +2048,7 @@
+     const std::uint32_t param = push_params({src.fbp, src.fbw, src.psm, src.dbx, src.dby, src.width, src.height, src.halved ? 1u : 0u, current});
+     g_commands.push_back({kDisplay, (src.width * g_scale + 7) / 8, (src.height * g_scale + 7) / 8, param});
+     const float sw = static_cast<float>(g_surface_width), sh = static_cast<float>(g_surface_height);
+-    const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
++    const float aspect = ws::present_wide() ? 16.0f / 9.0f : 4.0f / 3.0f;  // 0089: 4:3 pillarbox off-level
+     const float vw = std::min(sw, sh * aspect), vh = vw / aspect;
+     const std::uint32_t blit[8] = {src.width * g_scale, src.height * g_scale, current, previous, blend ? 1u : 0u, static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), ps2::video_options()};
+     wgpuQueueWriteBuffer(g_queue, g_blit_params, 0, blit, sizeof blit);
+--- a/runtime/src/gs/gs.cpp
++++ b/runtime/src/gs/gs.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "ps2/state.hpp"
+ #include "ps2/system.hpp"
++#include "ps2/widescreen.hpp"
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -628,6 +629,7 @@
+     int amin = 255, amax = 0, fmin = 255, fmax = 0, rgb_first = -1; // deadlocked-recomp: vertex alpha / fog range
+     std::uint64_t fogcol = 0;
+     std::uint32_t vu1_entry = 0; // deadlocked-recomp 0043: VU1 program that kicked the batch's first primitive
++    bool hud = false;           // deadlocked-recomp 0089: drawn with the 16:9 HUD mark
+ };
+ 
+ std::FILE *g_log = nullptr;
+@@ -752,12 +754,12 @@
+     Batch &b = g_batch;
+     if (!b.open) return;
+     b.open = false;
+-    std::fprintf(g_log, "%llu\t%llu\t%llu\t%d\t%03llX\t%016llX\t%016llX\t%016llX\t%016llX\t%016llX\t%016llX\t%016llX\t%.1f,%.1f-%.1f,%.1f\t%.1f,%.1f-%.1f,%.1f\ta%d-%d f%d-%d rgb%06X fogcol%06llX vu1 %04X call %u\n",
++    std::fprintf(g_log, "%llu\t%llu\t%llu\t%d\t%03llX\t%016llX\t%016llX\t%016llX\t%016llX\t%016llX\t%016llX\t%016llX\t%.1f,%.1f-%.1f,%.1f\t%.1f,%.1f-%.1f,%.1f\ta%d-%d f%d-%d rgb%06X fogcol%06llX vu1 %04X call %u%s\n",
+                  static_cast<unsigned long long>(g_draws++), static_cast<unsigned long long>(b.count), static_cast<unsigned long long>(b.first), b.ctx,
+                  static_cast<unsigned long long>(b.prim & 0x7FFu), static_cast<unsigned long long>(b.frame), static_cast<unsigned long long>(b.zbuf),
+                  static_cast<unsigned long long>(b.tex0), static_cast<unsigned long long>(b.tex1), static_cast<unsigned long long>(b.clamp),
+                  static_cast<unsigned long long>(b.alpha), static_cast<unsigned long long>(b.test), b.x0, b.y0, b.x1, b.y1, b.u0, b.v0, b.u1, b.v1,
+-                 b.amin, b.amax, b.fmin, b.fmax, b.rgb_first < 0 ? 0 : b.rgb_first, static_cast<unsigned long long>(b.fogcol & 0xFFFFFFu), b.vu1_entry & 0x3FFFu, b.vu1_entry >> 14);
++                 b.amin, b.amax, b.fmin, b.fmax, b.rgb_first < 0 ? 0 : b.rgb_first, static_cast<unsigned long long>(b.fogcol & 0xFFFFFFu), b.vu1_entry & 0x3FFFu, b.vu1_entry >> 14, b.hud ? " hud" : "");
+     if (g_every) dump_target(b.frame, g_target_rows, "after draw");
+     // deadlocked-recomp: PS2_CAPTURE_PROBE=x,y[,x,y...] logs those target pixels after every draw.
+     static std::vector<std::uint32_t> probe = [] {
+@@ -796,7 +798,7 @@
+     Batch &b = g_batch;
+     switch_target(x.frame);
+     if (!b.open || b.prim != (prim & 0x7FFu) || b.ctx != c || b.frame != x.frame || b.zbuf != x.zbuf || b.tex0 != x.tex0 || b.tex1 != x.tex1 ||
+-        b.clamp != x.clamp || b.alpha != x.alpha || b.test != x.test) {
++        b.clamp != x.clamp || b.alpha != x.alpha || b.test != x.test || b.hud != ws::g_gs_hud) {
+         flush();
+         b = Batch{};
+         b.open = true;
+@@ -813,6 +815,7 @@
+         b.x0 = b.y0 = b.u0 = b.v0 = 1e30f;
+         b.fogcol = s.fogcol;
+         b.vu1_entry = ps2::vu::kick_entry();
++        b.hud = ws::g_gs_hud;
+         b.x1 = b.y1 = b.u1 = b.v1 = -1e30f;
+         static const bool textures = std::getenv("PS2_CAPTURE_TEXTURES") != nullptr;
+         if (textures && (prim & 0x10u)) dump_texture(s, x.tex0);
+@@ -883,13 +886,27 @@
+     const int needed = prim == 0 ? 1 : (prim == 1 || prim == 2 || prim == 6) ? 2 : prim == 7 ? 1 : 3;
+     if (s.count < needed) return;
+     if (draw) {
+-        if (cpu_raster()) raster::draw(s, s.queue, needed);
++        // deadlocked-recomp 0089: UI primitives squeezed to 1:1 in 16:9 (the queue itself stays as sent).
++        Vertex squeezed[3];
++        const Vertex *v = s.queue;
++        std::uint64_t *scissor = nullptr, kept = 0;
++        if (ws::g_gs_hud) [[unlikely]]
++            if (ws::hud_vertices(s, s.queue, squeezed, needed)) {
++                v = squeezed;
++                const std::uint64_t pr = (s.prmodecont & 1u) ? s.prim : ((s.prim & 7u) | (s.prmode & ~7ull));
++                Context &x = s.ctx[(pr >> 9) & 1u];
++                scissor = &x.scissor;
++                kept = x.scissor;
++                x.scissor = ws::hud_scissor(x.frame, kept);
++            }
++        if (cpu_raster()) raster::draw(s, v, needed);
+ #ifdef PS2_GPU
+         if (gpu_on()) {
+             mark_draw(s);
+-            gpu::draw(s, s.queue, needed);
++            gpu::draw(s, v, needed);
+         }
+ #endif
++        if (scissor) [[unlikely]] *scissor = kept;
+         capture::prim(s, needed);
+         ++g_primitives;
+     }
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -176,6 +176,7 @@
+     time_frames();
+     apply_presses();
+     apply_patches(false);
++    ws::frame_check();  // deadlocked-recomp 0089
+     if (g_options.on_vblank) g_options.on_vblank();
+     iop::sio2::flush_cards();
+     if (g_options.trace_iop_modules && g_frames % 25 == 0) std::fprintf(stderr, "[frame] %llu prims %llu\n", static_cast<unsigned long long>(g_frames), static_cast<unsigned long long>(gs::primitives_drawn()));
+@@ -547,7 +548,7 @@
+         const std::uint8_t *payload = nullptr;
+         while (in.peek(h, payload)) {
+             switch (h.type) {
+-            case gs::queue::kVif1: vif::transfer(1, payload, h.arg0); break;
++            case gs::queue::kVif1: ws::g_vif_hud = h.arg1 & 1u; vif::transfer(1, payload, h.arg0); break;  // 0089
+             case gs::queue::kVif1Write: vif::write(1, h.arg0, h.arg1); break;
+             case gs::queue::kGif: gif::transfer(static_cast<int>(h.arg0), payload, h.arg1); break;
+             case gs::queue::kPath3Idle: gif::vif1_idle(); break;
+--- a/runtime/src/vif.cpp
++++ b/runtime/src/vif.cpp
+@@ -1,6 +1,7 @@
+ #include "vif.hpp"
+ 
+ #include "dmac.hpp"
++#include "ps2/widescreen.hpp"
+ #include "gs/gif.hpp"
+ #include "gs/queue.hpp"
+ #include "hw.hpp"
+@@ -306,7 +307,8 @@
+ }
+ 
+ void transfer(int unit, const std::uint8_t *data, std::uint32_t qwc) {
+-    if (shadow(unit)) gs::queue::vu().post(gs::queue::kVif1, qwc, 0, data, qwc * 16);
++    if (shadow(unit)) gs::queue::vu().post(gs::queue::kVif1, qwc, ws::g_dma_hud ? 1u : 0u, data, qwc * 16);  // 0089: HUD mark
++    else if (unit == 1 && !on_vu_thread()) ws::g_vif_hud = ws::g_dma_hud;
+     Unit &u = state(unit);
+     if (u.pending.empty() && !u.stalled) {
+         const auto *words = reinterpret_cast<const std::uint32_t *>(data);
+--- a/runtime/src/widescreen.cpp
++++ b/runtime/src/widescreen.cpp
+@@ -1,8 +1,11 @@
+-// deadlocked-recomp 0088: see ps2/widescreen.hpp.
++// deadlocked-recomp 0088 / 0089: see ps2/widescreen.hpp.
+ #include "ps2/widescreen.hpp"
+ #include "ps2/memory.hpp"
+ #include "ps2/system.hpp"
++#include "gs/gs.hpp"
+ 
++#include <algorithm>
++#include <atomic>
+ #include <bit>
+ #include <cmath>
+ #include <cstdio>
+@@ -12,6 +15,9 @@
+ namespace ps2::ws {
+ 
+ bool g_on = false;
++std::atomic<bool> g_wide{true};  // presenter: 16:9 (level image) or 4:3 pillarbox
++bool g_level = true;             // a single-player level image is loaded (pass 1 widening applies)
++bool g_hud = false, g_dma_hud = false, g_vif_hud = false, g_gs_hud = false;
+ 
+ namespace {
+ 
+@@ -33,9 +39,29 @@
+     {0x3E0u, 0xC60400B0u},  // lwc1  f4, 0xB0(s0)  projection x scale
+ };
+ 
++// Pass 2: the display-list write pointer the game's packet builders advance (lui 0x22; lw 0x3790).
++constexpr std::uint32_t kListPointer = 0x00223790u;
++struct Span {
++    std::uint32_t begin = 0, end = 0;
++    std::uint64_t frame = 0;
++};
++constexpr int kSpans = 16;
++Span g_spans[kSpans];
++int g_next = 0;
++std::uint32_t g_open = 0;
++bool g_inside = false;
++constexpr float kSqueeze = 0.75f;  // (4/3) / (16/9)
++// The pass-2 globals above sit in .bss between the EE RAM and the VIF/VU/GS state. Adding them moved every
++// later .bss array by 0x110 (VU side) / 0x140 (GS side, after g_state's 64-byte alignment), which changed
++// their offsets modulo 4 KiB relative to the EE RAM: on the Steam Machine's arena challenge that cost about
++// +8% L1 data misses and +18% LLC misses (+5-6% cycles) in p68/p68e/p68f, in 4:3 and 16:9 alike. This pad
++// makes the total growth exactly 0x1000, so every later array keeps p67a's offset modulo 4 KiB.
++[[gnu::used]] std::uint8_t g_bss_layout_pad[0xEE0];
++
+ }  // namespace
+ 
+ std::uint32_t widen_tan(std::uint32_t bits) {
++    if (!g_level) return bits;  // 0089: front-end / multiplayer image is shown 4:3 pillarboxed
+     const float t = std::bit_cast<float>(bits);
+     if (!(t > 0.0f) || !std::isfinite(t)) return bits;
+     return std::bit_cast<std::uint32_t>(t * g_scale);
+@@ -45,6 +71,11 @@
+     const char *off = std::getenv("PS2_WS_FOV");
+     g_on = g_options.widescreen && !(off && std::strcmp(off, "0") == 0);
+     if (g_on) std::fprintf(stderr, "[ws] 16:9 projection and culling hooks on (horizontal tangent x %.4f)\n", static_cast<double>(g_scale));
++    const char *hud = std::getenv("PS2_WS_HUD");
++    g_hud = g_options.widescreen && !(hud && std::strcmp(hud, "0") == 0);
++    g_level = !g_hud;
++    g_wide.store(!g_hud);
++    if (g_hud) std::fprintf(stderr, "[ws] 16:9 HUD proportions on (UI squeezed x %.2f around the centre)\n", static_cast<double>(kSqueeze));
+ }
+ 
+ void interp_load(Cpu &c, std::uint32_t pc, std::uint32_t word) {
+@@ -62,4 +93,71 @@
+     }
+ }
+ 
++void hud_begin() {
++    g_open = ld32(kListPointer);
++    g_inside = true;
++}
++
++void hud_end() {
++    if (!g_inside) return;
++    g_inside = false;
++    const std::uint32_t end = ld32(kListPointer);
++    if (end <= g_open || end - g_open > (8u << 20)) return;  // the list wrapped or was reset: skip this one
++    g_spans[g_next] = Span{g_open, end, frame_count()};
++    g_next = (g_next + 1) % kSpans;
++}
++
++// A list is built in one frame and sent the next (double buffered), so spans from the last two frames count.
++bool present_wide() { return g_options.widescreen && g_wide.load(std::memory_order_relaxed); }
++
++void frame_check() {
++    if (!g_hud) return;
++    const bool level = ld32(0x005D71A8u) == 0x27BDFFE0u && ld32(0x005D7240u) == 0x03E00008u && ld32(0x00546B38u) == 0x27BDFFA0u;
++    if (level == g_level) return;
++    g_level = level;
++    g_wide.store(level, std::memory_order_relaxed);
++    std::fprintf(stderr, "[ws] frame %llu: %s\n", static_cast<unsigned long long>(frame_count()), level ? "level image, 16:9" : "front-end/other image, 4:3 pillarbox");
++}
++
++bool hud_tag(std::uint32_t tag_address) {
++    const std::uint32_t a = tag_address & 0x01FFFFFFu;
++    const std::uint64_t now = frame_count();
++    for (const Span &s : g_spans)
++        if (s.end && a >= s.begin && a < s.end && now - s.frame <= 2u) return true;
++    return false;
++}
++
++bool hud_vertices(const gs::State &s, const gs::Vertex *in, gs::Vertex *out, int count) {
++    const std::uint64_t prim = (s.prmodecont & 1u) ? s.prim : ((s.prim & 7u) | (s.prmode & ~7ull));
++    const gs::Context &x = s.ctx[(prim >> 9) & 1u];
++    const std::uint32_t fbw = static_cast<std::uint32_t>(x.frame >> 16) & 0x3Fu;
++    if (!fbw) return false;
++    std::uint32_t x0 = 0xFFFFu, x1 = 0, y0 = 0xFFFFu, y1 = 0;
++    for (int i = 0; i < count; ++i) {
++        x0 = std::min(x0, in[i].x); x1 = std::max(x1, in[i].x);
++        y0 = std::min(y0, in[i].y); y1 = std::max(y1, in[i].y);
++    }
++    // Full-screen work (fades, tints, the strips that cover the screen) keeps covering the whole picture.
++    const std::uint32_t width = fbw * 64u * 16u;  // 12.4
++    if (y1 - y0 >= 384u * 16u || x1 - x0 >= width * 15u / 16u) return false;
++    const float centre = static_cast<float>(x.xyoffset & 0xFFFFu) + static_cast<float>(width) * 0.5f;
++    for (int i = 0; i < count; ++i) {
++        out[i] = in[i];
++        const float nx = centre + (static_cast<float>(in[i].x) - centre) * kSqueeze;
++        out[i].x = static_cast<std::uint32_t>(std::clamp(std::lround(nx), 0l, 0xFFFFl));
++    }
++    return true;
++}
++
++std::uint64_t hud_scissor(std::uint64_t frame, std::uint64_t scissor) {
++    const std::uint32_t fbw = static_cast<std::uint32_t>(frame >> 16) & 0x3Fu;
++    const int x0 = static_cast<int>(scissor & 0x7FFu), x1 = static_cast<int>((scissor >> 16) & 0x7FFu);
++    const int width = static_cast<int>(fbw) * 64;
++    if (!fbw || x0 <= 0 && x1 >= width - 1) return scissor;  // full width: whole-screen clipping stays
++    const float c = static_cast<float>(width) * 0.5f;
++    const int n0 = std::max(0, static_cast<int>(std::floor(c + (static_cast<float>(x0) - c) * kSqueeze)));
++    const int n1 = std::max(n0, static_cast<int>(std::ceil(c + (static_cast<float>(x1 + 1) - c) * kSqueeze)) - 1);
++    return (scissor & ~0x07FF07FFull) | static_cast<std::uint64_t>(n0 & 0x7FF) | (static_cast<std::uint64_t>(n1 & 0x7FF) << 16);
++}
++
+ }  // namespace ps2::ws

@@ -1,0 +1,13 @@
+diff --git a/runtime/include/ps2/system.hpp b/runtime/include/ps2/system.hpp
+index b6c896e..4faa64f 100644
+--- a/runtime/include/ps2/system.hpp
++++ b/runtime/include/ps2/system.hpp
+@@ -57,7 +57,7 @@ struct Options {
+     std::function<void(const std::string &name, const std::uint8_t *code, std::size_t size)> on_vu_program;
+     std::string vu_record_dir;
+     std::function<void(const std::string &token)> on_miss;
+-    bool interpret = false;
++    bool interpret = true;  // deadlocked-recomp 0047: run untranslated code in the interpreter by default (PS2_INTERP=0 halts, as before)
+     std::string memcard_path;
+     std::function<void()> on_memcard_saved;
+     std::string save_state_path;

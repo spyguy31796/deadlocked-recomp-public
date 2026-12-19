@@ -1,0 +1,202 @@
+diff --git a/runtime/src/vu_micro.cpp b/runtime/src/vu_micro.cpp
+index 6dff99b..52af801 100644
+--- a/runtime/src/vu_micro.cpp
++++ b/runtime/src/vu_micro.cpp
+@@ -1035,6 +1035,8 @@ std::chrono::steady_clock::time_point g_vu0_tsc_c0;
+ // and prints the VU1 share of wall time plus the busiest programs (entry address, calls, ms).
+ // deadlocked-recomp 0004 spin-detection counters (defined below)
+ extern std::uint64_t g_vu0_work_pairs, g_vu0_spin_pairs, g_vu0_skipped_syncs, g_vu0_head_spins, g_vu0_heads_learned, g_vu0_compiled_calls, g_vu0_compiled_pairs;
++extern std::uint64_t g_vu0_cert_blocks, g_vu0_cert_pairs, g_vu0_cert_wakes, g_vu0_stale_trips;
++bool vu0_firstpass_on();
+ bool vu0_compiled_on();
+ bool vu0_check_on();
+ extern std::uint64_t g_vu0_check_runs, g_vu0_check_bad;
+@@ -1085,6 +1087,8 @@ struct Prof {
+                          g_vu0_win_cpairs / frames, g_vu0_win_ccalls / frames, g_vu0_win_epairs / frames, g_vu0_win_ecalls / frames, ghz > 0 ? g_vu0_pcspin_tsc / ghz / 1e6 / frames : 0.0);
+             std::fprintf(stderr, "[vu1-prof] VU0 compiled code: %.0f Mcycles/frame (TSC %.2f GHz => %.2f ms/frame)\n", g_vu0_fn_tsc / 1e6 / frames, ghz, ghz > 0 ? g_vu0_fn_tsc / ghz / 1e6 / frames : 0.0);
+         }
++        std::fprintf(stderr, "[vu1-prof] VU0 first-pass poll blocks %llu (%llu pairs not run), wakes %llu, stale trips %llu%s\n", (unsigned long long)g_vu0_cert_blocks,
++                     (unsigned long long)g_vu0_cert_pairs, (unsigned long long)g_vu0_cert_wakes, (unsigned long long)g_vu0_stale_trips, vu0_firstpass_on() ? "" : " (off, PS2_VU0_FIRSTPASS=0)");
+         std::fprintf(stderr, "[vu1-prof] VU0 compiled: %llu calls, %llu pairs total%s\n", (unsigned long long)g_vu0_compiled_calls,
+                      (unsigned long long)g_vu0_compiled_pairs, vu0_compiled_on() ? "" : " (off, PS2_VU0_COMPILED=0)");
+         std::fprintf(stderr, "[vu1-prof] VU0 PC spin heads: %llu learned, %llu head spins total%s\n", (unsigned long long)g_vu0_heads_learned,
+@@ -1464,6 +1468,10 @@ constexpr std::size_t kVu0RegBytes = offsetof(Vu0Regs, tpc);
+ struct Vu0Spin {
+     bool blocked = false;
+     std::uint32_t skipped = 0;
++    // deadlocked-recomp 0039: blocked in a pure poll loop (see pure_poll): only these VI registers
++    // (bit mask, 0 = not certified) and a code change can release it.
++    std::uint32_t cert = 0, gen = 0;
++    std::uint16_t vi[16] = {};
+     Vu0Regs regs{};
+     std::uint8_t mem[4096];
+ };
+@@ -1568,6 +1576,63 @@ Vu0ProgramFn vu0_lookup(std::uint32_t address) {
+     return cache[address] = p == g_vu0_programs.end() ? nullptr : p->second;
+ }
+ 
++// deadlocked-recomp 0039: first-pass poll detection. A learned head whose loop, walked from the
++// current registers, is only upper NOPs, lower NOPs and B/IBxx branches and comes back to the head
++// is a pure poll: running it changes nothing but the pipe clock, so VU0 blocks on its first arrival
++// instead of after the trips that prove it (each trip was a compiled call or exact stretch plus
++// two register-file copies). The pipe clock still advances by those trips (at least 8 pairs, as
++// the trip rule below, and until a pending Q has landed), so flags, clip and Q land as before; the branch view is left as a
++// trip leaves it. Only the VI registers the branches read can release it, so EE accesses that do
++// not touch them skip the 592-byte register compare. PS2_VU0_FIRSTPASS=0 turns it off.
++bool vu0_firstpass_on() {
++    static const bool on = [] { const char *e = std::getenv("PS2_VU0_FIRSTPASS"); return !e || e[0] != '0'; }();
++    return on;
++}
++std::uint64_t g_vu0_cert_blocks = 0, g_vu0_cert_pairs = 0, g_vu0_cert_wakes = 0, g_vu0_stale_trips = 0;
++struct PollCert {
++    std::uint32_t len = 0, stalls = 0, reads = 0;
++};
++// `first` is what the head pair's branch reads (the branch view), `vi` what the later pairs read.
++bool pure_poll(const Unit &u, std::uint32_t head, const std::uint16_t *first, const std::uint16_t *vi, PollCert &c) {
++    c = PollCert{};
++    std::uint32_t pc = head, npc = (head + 8u) & 4095u;
++    for (std::uint32_t n = 0; n < 32u; ++n) {
++        std::uint32_t lo, hi;
++        std::memcpy(&lo, u.code + pc, 4);
++        std::memcpy(&hi, u.code + pc + 4, 4);
++        if ((hi & 0xFFFFFFFFu) != 0x000002FFu) return false;
++        const std::uint32_t current = pc;
++        pc = npc;
++        npc = (npc + 8u) & 4095u;
++        c.stalls += stall_of(u, current);
++        if (lo != 0x8000033Cu) {
++            const unsigned it = (lo >> 16) & 15u, is = (lo >> 11) & 15u;
++            const std::int32_t imm11 = static_cast<std::int32_t>(lo << 21) >> 21;
++            const std::uint32_t target = (current + 8u + static_cast<std::uint32_t>(imm11) * 8u) & 4095u;
++            const std::uint16_t *v = current == head && n == 0 ? first : vi;
++            const std::int16_t s = static_cast<std::int16_t>(v[is]);
++            bool take = false;
++            switch (lo >> 25) {
++            case 0x20: take = true; break;
++            case 0x28: take = v[is] == v[it]; c.reads |= (1u << is) | (1u << it); break;
++            case 0x29: take = v[is] != v[it]; c.reads |= (1u << is) | (1u << it); break;
++            case 0x2C: take = s < 0; c.reads |= 1u << is; break;
++            case 0x2D: take = s > 0; c.reads |= 1u << is; break;
++            case 0x2E: take = s <= 0; c.reads |= 1u << is; break;
++            case 0x2F: take = s >= 0; c.reads |= 1u << is; break;
++            default: return false;
++            }
++            if (take) npc = target;
++        }
++        ++c.len;
++        if (pc == head && npc == ((head + 8u) & 4095u)) {
++            c.reads = (c.reads & ~1u) | (1u << 16);
++            return true;
++        }
++    }
++    return false;
++}
++
+ bool step_pcspin(std::uint32_t budget, std::uint32_t chunk) {
+     Vu0Regs &r = *g_vu0_run.u.regs;
+     static std::uint64_t seen = ~0ull;
+@@ -1583,6 +1648,57 @@ bool step_pcspin(std::uint32_t budget, std::uint32_t chunk) {
+     for (std::uint32_t done = 0; done < budget;) {
+         const std::uint32_t pc = x.pc;
+         if (g_vu0_heads[(pc >> 3) & 511u]) {
++            PollCert c;
++            if (vu0_firstpass_on() && !x.ending && x.npc == ((pc + 8u) & 4095u) &&
++                (!x.view.live || std::memcmp(x.view.before, r.vi, sizeof x.view.before) == 0) && pure_poll(x.u, pc, r.vi, r.vi, c)) {
++                // As many trips as the proof below takes: 8 pairs, and a pending Q landed (a poll does not read Q).
++                std::uint32_t trips = (8u + c.len - 1u) / c.len;
++                if (x.pipe.q_pending && x.pipe.t + trips * c.len < x.pipe.q_ready) trips = (x.pipe.q_ready - x.pipe.t + c.len - 1u) / c.len;
++                x.pipe.t += trips * c.len;
++                x.pipe.stalls += trips * c.stalls;
++                std::memcpy(x.view.before, r.vi, sizeof x.view.before);
++                x.view.live = true;
++                g_vu0_work_pairs += chunk_work;
++                ++g_vu0_cert_blocks;
++                g_vu0_cert_pairs += trips * c.len;
++                g_vu0_spin.blocked = true;
++                g_vu0_spin.skipped = 0;
++                g_vu0_spin.cert = c.reads;
++                g_vu0_spin.gen = g_generation[0];
++                std::memcpy(g_vu0_spin.vi, r.vi, sizeof g_vu0_spin.vi);
++                return false;
++            }
++            // Woken at a poll head by an EE write: the head branch still reads the VI registers from
++            // before (branch view), so the first trip is usually one more pure trip. Account it as the
++            // exact runner would (pairs, pipe clock, view) without running it.
++            if (vu0_firstpass_on() && !x.ending && x.view.live && x.npc == ((pc + 8u) & 4095u) && pure_poll(x.u, pc, x.view.before, r.vi, c) &&
++                done + c.len <= budget && c.len <= (chunk_left ? chunk_left : chunk)) {
++                if (chunk_left == 0) {
++                    g_vu0_work_pairs += chunk_work;
++                    chunk_left = chunk;
++                    chunk_work = 0;
++                    x.lo_pc = pc;
++                    std::memcpy(&g_vu0_spin.regs, &r, kVu0RegBytes);
++                }
++                x.pipe.t += c.len;
++                x.pipe.stalls += c.stalls;
++                std::memcpy(x.view.before, r.vi, sizeof x.view.before);
++                ++g_vu0_stale_trips;
++                done += c.len;
++                chunk_work += c.len;
++                chunk_left -= c.len;
++                if (chunk_left == 0 && std::memcmp(&g_vu0_spin.regs, &r, kVu0RegBytes) == 0) {
++                    const std::uint32_t head = (x.lo_pc >> 3) & 511u;
++                    if (!g_vu0_heads[head]) ++g_vu0_heads_learned;
++                    g_vu0_heads[head] = 1;
++                    g_vu0_spin_pairs += chunk_work;
++                    g_vu0_spin.blocked = true;
++                    g_vu0_spin.skipped = 0;
++                    g_vu0_spin.cert = 0;
++                    return false;
++                }
++                continue;
++            }
+             const bool same = g_vu0_head.pc == pc && std::memcmp(&g_vu0_head.regs, &r, kVu0RegBytes) == 0;
+             // Flag reads see results 4 cycles late and Q lands later: only a trip of at least 8 pairs
+             // with no Q still landing counts, so a poll on a pending flag or Q is not taken for a spin.
+@@ -1594,6 +1710,7 @@ bool step_pcspin(std::uint32_t budget, std::uint32_t chunk) {
+                 std::memcpy(&g_vu0_spin.regs, &r, kVu0RegBytes);
+                 g_vu0_spin.blocked = true;
+                 g_vu0_spin.skipped = 0;
++                g_vu0_spin.cert = 0;
+                 return false;
+             }
+             if (!same) {
+@@ -1676,6 +1793,7 @@ bool step_pcspin(std::uint32_t budget, std::uint32_t chunk) {
+             chunk_work = 0;
+             g_vu0_spin.blocked = true;
+             g_vu0_spin.skipped = 0;
++            g_vu0_spin.cert = 0;
+             return false;
+         }
+     }
+@@ -1717,6 +1835,7 @@ bool step_checked_inner(std::uint32_t budget, std::uint32_t chunk) {
+             if (vu0_spin_on()) {
+                 g_vu0_spin.blocked = true;
+                 g_vu0_spin.skipped = 0;
++                g_vu0_spin.cert = 0;
+                 return false;
+             }
+         } else {
+@@ -1737,7 +1856,21 @@ void vu0_finish() {
+ 
+ // One slice at an EE COP2 access (see Vu0Spin); true once the program has ended.
+ bool vu0_slice_step() {
+-    if (g_vu0_spin.blocked) {
++    if (g_vu0_spin.blocked && g_vu0_spin.cert) {
++        const std::uint16_t *vi = g_vu0_run.u.regs->vi;
++        bool wake = g_vu0_spin.gen != g_generation[0];
++        for (std::uint32_t m = g_vu0_spin.cert & 0xFFFEu; m && !wake; m &= m - 1u) {
++            const unsigned k = static_cast<unsigned>(__builtin_ctz(m));
++            wake = vi[k] != g_vu0_spin.vi[k];
++        }
++        if (!wake) {
++            ++g_vu0_skipped_syncs;
++            return false;
++        }
++        ++g_vu0_cert_wakes;
++        g_vu0_spin.blocked = false;
++        g_vu0_spin.cert = 0;
++    } else if (g_vu0_spin.blocked) {
+         if (std::memcmp(&g_vu0_spin.regs, g_vu0_run.u.regs, kVu0RegBytes) != 0) g_vu0_spin.blocked = false;
+         else if (++g_vu0_spin.skipped < kVu0Fallback) {
+             ++g_vu0_skipped_syncs;

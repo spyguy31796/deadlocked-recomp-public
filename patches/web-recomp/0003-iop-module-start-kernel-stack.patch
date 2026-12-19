@@ -1,0 +1,57 @@
+diff --git a/runtime/src/iop/kernel.cpp b/runtime/src/iop/kernel.cpp
+index 9349970..44ca720 100644
+--- a/runtime/src/iop/kernel.cpp
++++ b/runtime/src/iop/kernel.cpp
+@@ -30,6 +30,11 @@ namespace {
+ constexpr std::uint32_t kKernelBase = 0x00001000u;
+ constexpr std::uint32_t kUserBase = 0x00020000u;
+ constexpr std::uint32_t kInterruptStack = 0x0001F000u;
++// deadlocked-recomp: the real loader runs module_start on its own (kernel) stack, so it costs the
++// game's user heap nothing. Deadlocked loads all its IRX into one fixed 0x7F600 block, which a
++// 16 KB user-heap stack per module start overflows. Module starts use this kernel-area stack.
++constexpr std::uint32_t kModuleStartStack = 0x00017000u, kModuleStartStackSize = 0x4000u;
++bool g_module_start_stack_busy = false;
+ constexpr int kDefaultModulePriority = 8;
+ constexpr std::int64_t kSlice = 512;
+ 
+@@ -458,7 +463,7 @@ std::uint32_t free_max() {
+ std::uint32_t kernel_alloc(std::uint32_t size) {
+     const std::uint32_t at = g_kernel_top;
+     g_kernel_top += (size + 15u) & ~15u;
+-    if (g_kernel_top > kInterruptStack - 0x4000u) std::fprintf(stderr, "[iop] kernel area exhausted\n");
++    if (g_kernel_top > kModuleStartStack) std::fprintf(stderr, "[iop] kernel area exhausted\n");
+     std::memset(ram_ptr(at), 0, size);
+     return at;
+ }
+@@ -532,6 +537,7 @@ void boot() {
+     g_current = 0;
+     g_next_thread = g_next_module = 1;
+     g_kernel_top = kKernelBase;
++    g_module_start_stack_busy = false;
+     g_now = g_target = 0;
+     g_switch = g_suspended = false;
+     g_nesting = 0;
+@@ -736,10 +742,22 @@ bool start_module(int id, const std::string &args, std::function<void(int, int)>
+     }
+     set_ram32(argv_at + 4u * static_cast<std::uint32_t>(argv.size()), 0);
+ 
+-    const int tid = create_thread(entry, 0x4000u, kDefaultModulePriority, gp, 0x02000000u, 0);
++    const bool kernel_stack = !g_module_start_stack_busy;
++    const int tid = create_thread(entry, kernel_stack ? 0u : 0x4000u, kDefaultModulePriority, gp, 0x02000000u, 0);
+     Thread *t = thread(tid);
++    if (kernel_stack) {
++        if (t->stack) free(t->stack);
++        t->stack = kModuleStartStack;
++        t->stack_size = kModuleStartStackSize;
++        g_module_start_stack_busy = true;
++    }
+     t->on_exit = [id, tid, argv_at, done]() {
+         const std::uint32_t result = thread(tid)->context.r[2];
++        if (Thread *self = thread(tid); self && self->stack) {
++            if (self->stack == kModuleStartStack) g_module_start_stack_busy = false;
++            else free(self->stack);
++            self->stack = 0;  // deadlocked-recomp: the start thread's stack goes back once it returns
++        }
+         if (done) done(id, static_cast<int>(result));
+         free(argv_at);
+         if (g_trace_modules) std::fprintf(stderr, "[iop] module %d started, result %d\n", id, static_cast<std::int32_t>(result));

@@ -1,0 +1,48 @@
+--- a/runtime/src/gs/gs.cpp
++++ b/runtime/src/gs/gs.cpp
+@@ -899,6 +899,45 @@
+                 kept = x.scissor;
+                 x.scissor = ws::hud_scissor(x.frame, kept);
+             }
++        // deadlocked-recomp 0090: a screen-space-mapped STQ triangle (U = X + 0.5 and V = Y + 0.5 at every vertex, the
++        // composite that lays a mobile's shadow buffer over the pixels it covers) whose far vertex left the 12.4
++        // range wrapped its 16-bit XYZ while its S/T (floats) did not, so the triangle covered the wrong pixels and
++        // stretched the shadow buffer's clamped edge across the screen. Put that vertex back where its S/T say,
++        // clamped to the GS range, with S/T moved along so the triangle still samples the texel under each pixel.
++        Vertex unwrapped[3];
++        if (needed == 3 && v == s.queue) [[unlikely]] {
++            const std::uint64_t pr = (s.prmodecont & 1u) ? s.prim : ((s.prim & 7u) | (s.prmode & ~7ull));
++            if ((pr & 0x110u) == 0x10u) {
++                const Context &c = s.ctx[(pr >> 9) & 1u];
++                const double ox = static_cast<double>(c.xyoffset & 0xFFFFu), oy = static_cast<double>((c.xyoffset >> 32) & 0xFFFFu);
++                const double tw = static_cast<double>(1u << ((c.tex0 >> 26) & 15u)), th = static_cast<double>(1u << ((c.tex0 >> 30) & 15u));
++                bool mapped = true, wrapped = false;
++                double kx[3], ky[3];
++                for (int i = 0; i < 3 && mapped; ++i) {
++                    const double q = v[i].q;
++                    if (!(q > 0.0) || !std::isfinite(q) || !std::isfinite(v[i].s) || !std::isfinite(v[i].t)) { mapped = false; break; }
++                    const double dx = v[i].s / q * tw * 16.0 - 8.0 - (static_cast<double>(v[i].x & 0xFFFFu) - ox);
++                    const double dy = v[i].t / q * th * 16.0 - 8.0 - (static_cast<double>(v[i].y & 0xFFFFu) - oy);
++                    kx[i] = std::nearbyint(dx / 65536.0);
++                    ky[i] = std::nearbyint(dy / 65536.0);
++                    mapped = std::fabs(dx - kx[i] * 65536.0) <= 16.0 && std::fabs(dy - ky[i] * 65536.0) <= 16.0;
++                    wrapped = wrapped || kx[i] != 0.0 || ky[i] != 0.0;
++                }
++                if (mapped && wrapped) {
++                    for (int i = 0; i < 3; ++i) {
++                        unwrapped[i] = v[i];
++                        if (kx[i] == 0.0 && ky[i] == 0.0) continue;
++                        const double x = std::clamp(static_cast<double>(v[i].x & 0xFFFFu) + kx[i] * 65536.0, 0.0, 65535.0);
++                        const double y = std::clamp(static_cast<double>(v[i].y & 0xFFFFu) + ky[i] * 65536.0, 0.0, 65535.0);
++                        unwrapped[i].x = static_cast<std::uint32_t>(x);
++                        unwrapped[i].y = static_cast<std::uint32_t>(y);
++                        unwrapped[i].s = static_cast<float>((x - ox + 8.0) / 16.0 / tw * v[i].q);
++                        unwrapped[i].t = static_cast<float>((y - oy + 8.0) / 16.0 / th * v[i].q);
++                    }
++                    v = unwrapped;
++                }
++            }
++        }
+         if (cpu_raster()) raster::draw(s, v, needed);
+ #ifdef PS2_GPU
+         if (gpu_on()) {

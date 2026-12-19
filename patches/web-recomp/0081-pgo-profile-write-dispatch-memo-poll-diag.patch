@@ -1,0 +1,118 @@
+diff --git a/host/window.cpp b/host/window.cpp
+index c72c572..566a02d 100644
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -26,6 +26,8 @@
+ #include <thread>
+ #include <vector>
+ 
++extern "C" int __llvm_profile_write_file(void) __attribute__((weak));
++
+ namespace {
+ 
+ enum Button : std::uint16_t {
+@@ -670,5 +672,7 @@ int run_window(const std::function<int()> &emulate) {
+     if (g_frame_log) std::fclose(g_frame_log);
+     SDL_Quit();
+     std::fflush(nullptr);
++    // deadlocked-recomp 0081: a profile-instrumented build (PGO training) writes its counters here; _Exit skips atexit
++    if (__llvm_profile_write_file) __llvm_profile_write_file();
+     std::_Exit(result);
+ }
+diff --git a/runtime/include/ps2/input_rec.hpp b/runtime/include/ps2/input_rec.hpp
+index 387097f..f8b9b99 100644
+--- a/runtime/include/ps2/input_rec.hpp
++++ b/runtime/include/ps2/input_rec.hpp
+@@ -20,5 +20,8 @@ std::time_t wall_time();  // time(nullptr), or the recorded session's clock duri
+ void flush();
+ // deadlocked-recomp 0080: end of run (also the quit combo): flush, fsync and close the recording file.
+ void close();
++// deadlocked-recomp 0081 (diag): poll counters, logged when a state is saved; PS2_INPUT_PLAY_POLLS=p0,p1 starts a replay there
++// (with --load-state of that state) so a replay can resume mid-session.
++void log_polls();
+ 
+ }
+diff --git a/runtime/src/dispatch.cpp b/runtime/src/dispatch.cpp
+index a9a58f5..2e73424 100644
+--- a/runtime/src/dispatch.cpp
++++ b/runtime/src/dispatch.cpp
+@@ -101,7 +101,10 @@ bool unit_in_place(const ModuleInfo &m, std::uint32_t pc) {
+ // deadlocked-recomp 0060: (from, to, at) depend only on the module's static tables and the offset, so a small
+ // direct-mapped memo answers repeat pcs without the three binary searches. The check words are still read every call.
+ // PS2_NEAR_MEMO=0 turns it off.
+-struct NearMemo { const ModuleInfo *m = nullptr; std::uint32_t offset = 0, from = 0, to = 0, at = 0; };
++struct NearMemo { const ModuleInfo *m = nullptr; std::uint32_t offset = 0, from = 0, to = 0, at = 0; const UnitInfo *unit = nullptr; };
++// deadlocked-recomp 0081: the memo entry near_in_place used last; module_unit is a pure function of the module's static
++// tables, so dispatch takes the unit from it for the same (module, offset) instead of searching again.
++const NearMemo *g_near_last = nullptr;
+ NearMemo g_near_memo[1024];
+ bool near_memo_on() {
+     static const bool on = [] { const char *e = std::getenv("PS2_NEAR_MEMO"); return !e || e[0] != '0'; }();
+@@ -120,8 +123,9 @@ bool near_in_place(const Instance &i, std::uint32_t pc) {
+     } else {
+         unit_checks(m, offset, from, to);
+         at = first_check(m, offset);
+-        if (near_memo_on()) e = NearMemo{&m, offset, from, to, at};
++        if (near_memo_on()) e = NearMemo{&m, offset, from, to, at, module_unit(m, offset)};
+     }
++    g_near_last = (e.m == &m && e.offset == offset) ? &e : nullptr;
+     if (from == to) return false;
+     const std::uint32_t c = from + g_spot_cursor++ % (to - from);
+     if (!check_ok(i.base, m.checks[2 * c], m.checks[2 * c + 1])) return false;
+@@ -503,7 +507,8 @@ void dispatch(Cpu &c, std::uint32_t, std::uint32_t depth) {
+         const Instance *m = instance_for(pc);
+         for (int attempt = 0; m && attempt < 2; ++attempt) {
+             const std::uint32_t base = m->base;
+-            const UnitInfo *mu = module_unit(*m->module, pc - base);
++            const NearMemo *nl = g_near_last;
++            const UnitInfo *mu = nl && nl->m == m->module && nl->offset == pc - base ? nl->unit : module_unit(*m->module, pc - base);
+             const std::uint16_t entry = mu ? mu->entries[(pc - base - mu->base) >> 2] : 0;
+             if (entry) {
+                 if (g_tstats.on && (m->module->flags & kModuleTemplate)) ++g_tstats.entered;
+diff --git a/runtime/src/input_rec.cpp b/runtime/src/input_rec.cpp
+index 75b4b50..aca1692 100644
+--- a/runtime/src/input_rec.cpp
++++ b/runtime/src/input_rec.cpp
+@@ -1,5 +1,7 @@
+ #include "ps2/input_rec.hpp"
+ 
++#include <cstdlib>
++
+ #include "ps2/system.hpp"
+ 
+ #include <cstdio>
+@@ -94,6 +96,11 @@ bool start_play(const std::string &path) {
+         ++n;
+     }
+     g_play = true;
++    if (const char *s = std::getenv("PS2_INPUT_PLAY_POLLS"); s && *s) {
++        unsigned a = 0, b = 0;
++        if (std::sscanf(s, "%u,%u", &a, &b) >= 1) g_polls[0] = a, g_polls[1] = b;
++        std::fprintf(stderr, "[input] replay starts at polls %u,%u\n", g_polls[0], g_polls[1]);
++    }
+     std::fprintf(stderr, "[input] replaying %zu pad changes from %s (%s)\n", n, path.c_str(), header.c_str());
+     return true;
+ }
+@@ -140,6 +147,10 @@ void on_poll(int port, bool &connected, std::uint16_t &buttons, std::uint8_t axe
+     }
+ }
+ 
++void log_polls() {
++    if (g_play || g_out) std::fprintf(stderr, "[input] polls %u,%u at frame %llu\n", g_polls[0], g_polls[1], static_cast<unsigned long long>(frame_count()));
++}
++
+ std::time_t wall_time() { return static_cast<std::time_t>(static_cast<long long>(std::time(nullptr)) + g_time_offset); }
+ 
+ void flush() {
+diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
+index 7c2fb37..3413b35 100644
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -473,6 +473,7 @@ int run() {
+         if (g_state_request) {
+             g_state_request = false;
+             save_state(g_options.save_state_path);
++            input_rec::log_polls();
+         }
+         c.pc &= ~kUnwind;
+         run_due_events();

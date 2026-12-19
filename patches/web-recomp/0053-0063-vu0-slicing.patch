@@ -1,0 +1,119 @@
+--- a/runtime/src/vu_micro.cpp
++++ b/runtime/src/vu_micro.cpp
+@@ -1558,6 +1558,28 @@
+ };
+ Vu0Spin g_vu0_spin;
+ 
++// deadlocked-recomp 0059: stretch/head compares of the register file. Same answer as
++// memcmp(a, b, kVu0RegBytes) == 0, but checks the bytes a working stretch almost always changes
++// first (acc, VI, Q/P/I/R, MAC/status/clip at the tail) and compares in fixed 16-byte blocks the
++// compiler vectorizes, instead of glibc memcmp walking from vf0 (a constant) upward.
++// (PS2_VU0_MEMCMP is gone since 0063.)
++// 0063: branchless, always inlined: the blocked-VU0 path (every EE COP2 access while VU0 spins, up to kVu0Fallback)
++// finds the registers equal almost every time, so early exits only cost branches; 37 16-byte XORs ORed together.
++__attribute__((always_inline)) inline bool vu0_regs_same(const Vu0Regs &a, const Vu0Regs &b) {
++    static_assert(kVu0RegBytes == 592 && kVu0RegBytes % 16 == 0, "Vu0Regs layout");
++    typedef std::uint64_t u64x2 __attribute__((vector_size(16)));
++    const auto *pa = reinterpret_cast<const unsigned char *>(&a);
++    const auto *pb = reinterpret_cast<const unsigned char *>(&b);
++    u64x2 d = {0, 0};
++    for (std::size_t o = 0; o < kVu0RegBytes; o += 16) {
++        u64x2 x, y;
++        std::memcpy(&x, pa + o, 16);
++        std::memcpy(&y, pb + o, 16);
++        d |= x ^ y;
++    }
++    return (d[0] | d[1]) == 0;
++}
++
+ std::uint32_t vu0_chunk() {
+     static const std::uint32_t n = [] { const char *e = std::getenv("PS2_VU0_CHUNK"); return e ? std::max(1u, static_cast<std::uint32_t>(std::atoi(e))) : 16u; }();
+     return n;
+@@ -1674,7 +1696,7 @@
+     std::uint32_t len = 0, stalls = 0, reads = 0;
+ };
+ // `first` is what the head pair's branch reads (the branch view), `vi` what the later pairs read.
+-bool pure_poll(const Unit &u, std::uint32_t head, const std::uint16_t *first, const std::uint16_t *vi, PollCert &c) {
++static bool pure_poll_walk(const Unit &u, std::uint32_t head, const std::uint16_t *first, const std::uint16_t *vi, PollCert &c) {
+     c = PollCert{};
+     std::uint32_t pc = head, npc = (head + 8u) & 4095u;
+     std::uint32_t path[32];
+@@ -1729,6 +1751,11 @@
+     return false;
+ }
+ 
++// (0053 poll memo removed for p25: slower on the real path.)
++inline bool pure_poll(const Unit &u, std::uint32_t head, const std::uint16_t *first, const std::uint16_t *vi, PollCert &c) {
++    return pure_poll_walk(u, head, first, vi, c);
++}
++
+ bool step_pcspin(std::uint32_t budget, std::uint32_t chunk) {
+     Vu0Regs &r = *g_vu0_run.u.regs;
+     static std::uint64_t seen = ~0ull;
+@@ -1783,7 +1810,7 @@
+                 done += c.len;
+                 chunk_work += c.len;
+                 chunk_left -= c.len;
+-                if (chunk_left == 0 && std::memcmp(&g_vu0_spin.regs, &r, kVu0RegBytes) == 0) {
++                if (chunk_left == 0 && vu0_regs_same(g_vu0_spin.regs, r)) {
+                     const std::uint32_t head = (x.lo_pc >> 3) & 511u;
+                     if (!g_vu0_heads[head]) ++g_vu0_heads_learned;
+                     g_vu0_heads[head] = 1;
+@@ -1795,7 +1822,7 @@
+                 }
+                 continue;
+             }
+-            const bool same = g_vu0_head.pc == pc && std::memcmp(&g_vu0_head.regs, &r, kVu0RegBytes) == 0;
++            const bool same = g_vu0_head.pc == pc && vu0_regs_same(g_vu0_head.regs, r);
+             // Flag reads see results 4 cycles late and Q lands later: only a trip of at least 8 pairs
+             // with no Q still landing counts, so a poll on a pending flag or Q is not taken for a spin.
+             if (same && done - g_vu0_head.at >= 8u && !(x.pipe.q_pending && x.pipe.t < x.pipe.q_ready)) {
+@@ -1838,9 +1865,11 @@
+             // 0028: compiled code is not held to the 16-pair spin chunk; it still exits at learned heads,
+             // and a stretch that changed nothing is still caught by the chunk compare below.
+             const std::uint32_t span = vu0_longrun_on() ? budget - done : want;
+-            const std::uint64_t tsc0 = __builtin_readcyclecounter();
++            // deadlocked-recomp 0056: the TSC reads (2 per compiled call, 2 per slice) only inside a PS2_VU1_PROF window.
++            const bool prof = g_prof_window;
++            const std::uint64_t tsc0 = prof ? __builtin_readcyclecounter() : 0;
+             const std::uint64_t res = g_vu0_fn(r, g_vu0_mem, x.pipe, x.pc, t0 + span, g_vu0_heads);
+-            g_vu0_fn_tsc += __builtin_readcyclecounter() - tsc0;
++            if (prof) g_vu0_fn_tsc += __builtin_readcyclecounter() - tsc0;
+             n = x.pipe.t - t0;
+             if (check && n && !(res & kVu0NotRun)) {
+                 const Vu0Regs rc = r;
+@@ -1880,7 +1909,7 @@
+             g_vu0_work_pairs += chunk_work;
+             return true;
+         }
+-        if (chunk_left == 0 && std::memcmp(&g_vu0_spin.regs, &r, kVu0RegBytes) == 0) {
++        if (chunk_left == 0 && vu0_regs_same(g_vu0_spin.regs, r)) {
+             // A whole stretch changed nothing: learn its loop head and block.
+             const std::uint32_t head = (x.lo_pc >> 3) & 511u;
+             if (!g_vu0_heads[head]) ++g_vu0_heads_learned;
+@@ -1911,6 +1940,7 @@
+ }
+ bool step_checked_inner(std::uint32_t budget, std::uint32_t chunk) {
+     if (vu0_spin_on() && !vu0_spin_mem() && vu0_pcspin_on()) {
++        if (!g_prof_window) return step_pcspin(budget, chunk);
+         const std::uint64_t k = __builtin_readcyclecounter();
+         const bool done = step_pcspin(budget, chunk);
+         g_vu0_pcspin_tsc += __builtin_readcyclecounter() - k;
+@@ -1926,7 +1956,7 @@
+             return true;
+         }
+         done += n;
+-        if (std::memcmp(&g_vu0_spin.regs, &r, kVu0RegBytes) == 0 && (!vu0_spin_mem() || std::memcmp(g_vu0_spin.mem, g_vu0_mem, sizeof g_vu0_spin.mem) == 0)) {
++        if (vu0_regs_same(g_vu0_spin.regs, r) && (!vu0_spin_mem() || std::memcmp(g_vu0_spin.mem, g_vu0_mem, sizeof g_vu0_spin.mem) == 0)) {
+             g_vu0_spin_pairs += n;
+             if (vu0_spin_on()) {
+                 g_vu0_spin.blocked = true;
+@@ -1967,7 +1997,7 @@
+         g_vu0_spin.blocked = false;
+         g_vu0_spin.cert = 0;
+     } else if (g_vu0_spin.blocked) {
+-        if (std::memcmp(&g_vu0_spin.regs, g_vu0_run.u.regs, kVu0RegBytes) != 0) g_vu0_spin.blocked = false;
++        if (!vu0_regs_same(g_vu0_spin.regs, *g_vu0_run.u.regs)) g_vu0_spin.blocked = false;
+         else if (++g_vu0_spin.skipped < kVu0Fallback) {
+             ++g_vu0_skipped_syncs;
+             return false;

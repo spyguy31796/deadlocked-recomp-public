@@ -1,0 +1,56 @@
+--- a/runtime/include/ps2/mmi.hpp
++++ b/runtime/include/ps2/mmi.hpp
+@@ -4,6 +4,7 @@
+ 
+ #include <bit>
+ #include <cstdint>
++#include <cstring>
+ #include <limits>
+ 
+ namespace ps2::mmi {
+@@ -37,6 +38,20 @@
+         d = r; \
+     }
+ 
++// deadlocked-recomp 0064: the interleave/pack MMI ops as one vector shuffle (lanes 0..n-1 = t, n..2n-1 = s), so the
++// result is written with one 16-byte store. Built lane by lane, the compiler stored it in pieces (an 8-byte and three
++// 2-byte stores) and the next 16-byte load of the register (PSLLW right after PEXTLH in the arena's unit_0067) stalled
++// on store forwarding. Same bits as the lane loops.
++#define PS2_SHUF(name, type, count, ...) \
++    inline void name(Reg128 &d, const Reg128 &s, const Reg128 &t) { \
++        typedef type vec __attribute__((vector_size(16))); \
++        vec a, b; \
++        std::memcpy(&a, &t, 16); \
++        std::memcpy(&b, &s, 16); \
++        const vec r = __builtin_shufflevector(a, b, __VA_ARGS__); \
++        std::memcpy(&d, &r, 16); \
++    }
++
+ PS2_LANES(paddw, w, 4, s.w[i] + t.w[i])
+ PS2_LANES(psubw, w, 4, s.w[i] - t.w[i])
+ PS2_LANES(paddh, h, 8, static_cast<std::uint16_t>(s.h[i] + t.h[i]))
+@@ -70,15 +85,15 @@
+ PS2_LANES(por, d, 2, s.d[i] | t.d[i])
+ PS2_LANES(pxor, d, 2, s.d[i] ^ t.d[i])
+ PS2_LANES(pnor, d, 2, ~(s.d[i] | t.d[i]))
+-PS2_LANES(pextlw, w, 4, (i & 1) ? s.w[i >> 1] : t.w[i >> 1])
+-PS2_LANES(pextuw, w, 4, (i & 1) ? s.w[2 + (i >> 1)] : t.w[2 + (i >> 1)])
+-PS2_LANES(pextlh, h, 8, (i & 1) ? s.h[i >> 1] : t.h[i >> 1])
+-PS2_LANES(pextuh, h, 8, (i & 1) ? s.h[4 + (i >> 1)] : t.h[4 + (i >> 1)])
+-PS2_LANES(pextlb, b, 16, (i & 1) ? s.b[i >> 1] : t.b[i >> 1])
+-PS2_LANES(pextub, b, 16, (i & 1) ? s.b[8 + (i >> 1)] : t.b[8 + (i >> 1)])
+-PS2_LANES(ppacw, w, 4, i < 2 ? t.w[i * 2] : s.w[(i - 2) * 2])
+-PS2_LANES(ppach, h, 8, i < 4 ? t.h[i * 2] : s.h[(i - 4) * 2])
+-PS2_LANES(ppacb, b, 16, i < 8 ? t.b[i * 2] : s.b[(i - 8) * 2])
++PS2_SHUF(pextlw, std::uint32_t, 4, 0, 4, 1, 5)  // was: PS2_LANES(pextlw, w, 4, (i & 1) ? s.w[i >> 1] : t.w[i >> 1])
++PS2_SHUF(pextuw, std::uint32_t, 4, 2, 6, 3, 7)  // was: PS2_LANES(pextuw, w, 4, (i & 1) ? s.w[2 + (i >> 1)] : t.w[2 + (i >> 1)])
++PS2_SHUF(pextlh, std::uint16_t, 8, 0, 8, 1, 9, 2, 10, 3, 11)  // was: PS2_LANES(pextlh, h, 8, (i & 1) ? s.h[i >> 1] : t.h[i >> 1])
++PS2_SHUF(pextuh, std::uint16_t, 8, 4, 12, 5, 13, 6, 14, 7, 15)  // was: PS2_LANES(pextuh, h, 8, (i & 1) ? s.h[4 + (i >> 1)] : t.h[4 + (i >> 1)])
++PS2_SHUF(pextlb, std::uint8_t, 16, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23)  // was: PS2_LANES(pextlb, b, 16, (i & 1) ? s.b[i >> 1] : t.b[i >> 1])
++PS2_SHUF(pextub, std::uint8_t, 16, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31)  // was: PS2_LANES(pextub, b, 16, (i & 1) ? s.b[8 + (i >> 1)] : t.b[8 + (i >> 1)])
++PS2_SHUF(ppacw, std::uint32_t, 4, 0, 2, 4, 6)  // was: PS2_LANES(ppacw, w, 4, i < 2 ? t.w[i * 2] : s.w[(i - 2) * 2])
++PS2_SHUF(ppach, std::uint16_t, 8, 0, 2, 4, 6, 8, 10, 12, 14)  // was: PS2_LANES(ppach, h, 8, i < 4 ? t.h[i * 2] : s.h[(i - 4) * 2])
++PS2_SHUF(ppacb, std::uint8_t, 16, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30)  // was: PS2_LANES(ppacb, b, 16, i < 8 ? t.b[i * 2] : s.b[(i - 8) * 2])
+ PS2_LANES(pinth, h, 8, (i & 1) ? s.h[4 + (i >> 1)] : t.h[i >> 1])
+ PS2_LANES(pinteh, h, 8, (i & 1) ? s.h[i & ~1] : t.h[i & ~1])
+ PS2_LANES(pcpyld, d, 2, i ? s.d[0] : t.d[0])

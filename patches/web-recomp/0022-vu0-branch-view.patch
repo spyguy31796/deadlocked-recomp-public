@@ -1,0 +1,17 @@
+deadlocked-recomp: compiled VU0 code is entered only when the exact runner's branch view matches the current integer registers.
+diff --git a/runtime/src/vu_micro.cpp b/runtime/src/vu_micro.cpp
+index 97efee1..4209ac6 100644
+--- a/runtime/src/vu_micro.cpp
++++ b/runtime/src/vu_micro.cpp
+@@ -1591,7 +1591,10 @@ bool step_pcspin(std::uint32_t budget, std::uint32_t chunk) {
+         bool ended = false;
+         const std::uint32_t want = std::min(chunk_left, budget - done);
+         std::uint32_t n = 0;
+-        if (g_vu0_fn && !x.ending && x.npc == ((x.pc + 8u) & 4095u)) {
++        // A branch reads the integer registers from before the previous pair (BranchView); while that
++        // still differs from the registers now (the previous pair or the EE wrote one), the exact runner
++        // steps on, so compiled code always starts where its branches read the current registers.
++        if (g_vu0_fn && !x.ending && x.npc == ((x.pc + 8u) & 4095u) && (!x.view.live || std::memcmp(x.view.before, r.vi, sizeof x.view.before) == 0)) {
+             const std::uint32_t t0 = x.pipe.t;
+             static Vu0Regs r0;
+             static std::uint8_t m0[4096], mc[4096];

@@ -1,0 +1,26 @@
+deadlocked-recomp: vurecomp --vu0 keeps raw (unclamped) operands, as the exact runner does.
+diff --git a/recomp/vurecomp.cpp b/recomp/vurecomp.cpp
+index 0c9d11a..0f8ccbf 100644
+--- a/recomp/vurecomp.cpp
++++ b/recomp/vurecomp.cpp
+@@ -675,6 +675,7 @@ std::string generate(const Program &p, std::string &name) {
+         replace_all(o, "vu::interpret(", "fl.flush_q(r); vu::interpret(");
+         replace_all(o, "r.tpc = ", "fl.flush_q(r); r.tpc = ");
+     }
++    if (g_vu0) replace_all(o, "vfix(", "vraw(");  // raw operands, like the exact runner
+     if (g_vu0)  // VU0 follows the exact runner's PS2 float rules (fp::), not host rounding
+         for (const char *op : {"vaddn(", "vsubn(", "vmuln(", "vmaddn(", "vmsubn(", "vadd(", "vsub(", "vmul(", "vmadd(", "vmsub(", "vftoi(", "vitof("}) {
+             std::string to = op;
+diff --git a/runtime/include/ps2/vu_ops.hpp b/runtime/include/ps2/vu_ops.hpp
+index 011d710..8e9c870 100644
+--- a/runtime/include/ps2/vu_ops.hpp
++++ b/runtime/include/ps2/vu_ops.hpp
+@@ -421,6 +421,8 @@ PS2_VU_INLINE v4u vfix(v4u x) {
+     const v4i normal = (v4f)clamped >= (v4f)(v4i){0x00800000, 0x00800000, 0x00800000, 0x00800000};
+     return (x & 0x80000000u) | (v4u)(clamped & normal);
+ }
++// deadlocked-recomp 0025: VU0 code keeps raw operands, as the exact runner does (fp:: flushes for itself).
++PS2_VU_INLINE v4u vraw(v4u x) { return x; }
+ PS2_VU_INLINE v4f vin(v4u x) { return (v4f)vfix(x); }
+ PS2_VU_INLINE v4u vout(v4f f) { return vfix((v4u)f); }
+ PS2_VU_INLINE v4f vnorm(v4f f) { return (v4f)vfix((v4u)f); }

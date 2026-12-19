@@ -1,0 +1,21 @@
+--- a/runtime/src/input_rec.cpp
++++ b/runtime/src/input_rec.cpp
+@@ -151,7 +151,17 @@
+     if (g_play || g_out) std::fprintf(stderr, "[input] polls %u,%u at frame %llu\n", g_polls[0], g_polls[1], static_cast<unsigned long long>(frame_count()));
+ }
+ 
+-std::time_t wall_time() { return static_cast<std::time_t>(static_cast<long long>(std::time(nullptr)) + g_time_offset); }
++// deadlocked-recomp 0085 (test only): PS2_RTC_FIXED=<unix seconds> makes the guest RTC (sceCdReadClock and the
++// cdvdfsv clock RPC) read that time plus one second per 60 emulated vblanks instead of the host clock, so replays
++// and state runs are strictly deterministic. Unset (the default): the host clock, exactly as before.
++std::time_t wall_time() {
++    static const long long fixed = [] {
++        const char *s = std::getenv("PS2_RTC_FIXED");
++        return (s && *s) ? std::atoll(s) : -1LL;
++    }();
++    if (fixed >= 0) return static_cast<std::time_t>(fixed + static_cast<long long>(frame_count() / 60));
++    return static_cast<std::time_t>(static_cast<long long>(std::time(nullptr)) + g_time_offset);
++}
+ 
+ void flush() {
+     if (g_out) std::fflush(g_out);

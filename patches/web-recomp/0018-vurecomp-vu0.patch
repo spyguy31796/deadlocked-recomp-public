@@ -1,0 +1,215 @@
+deadlocked-recomp: vurecomp --vu0 compiles recorded VU0 programs: 4 KB masks, qword0 accessor, entry at any non-delay-slot branch target, exits to the exact runner (pipe time budget, spin heads, unsupported pairs, jumps), shared FlagPipe.
+diff --git a/recomp/vurecomp.cpp b/recomp/vurecomp.cpp
+index a7e0785..661f93c 100644
+--- a/recomp/vurecomp.cpp
++++ b/recomp/vurecomp.cpp
+@@ -16,7 +16,9 @@ namespace fs = std::filesystem;
+ 
+ namespace {
+ 
+-constexpr std::uint32_t kMask = 16383u;
++// deadlocked-recomp 0018: --vu0 compiles VU0 programs (4 KB micro memory) instead of VU1 ones.
++std::uint32_t kMask = 16383u;
++bool g_vu0 = false;
+ constexpr int kAcc = 32;
+ 
+ struct Program {
+@@ -473,6 +475,7 @@ std::string local_vi(std::string o) {
+     if (!sync.empty()) {
+         replace_all(o, "vu::interpret(", sync + "vu::interpret(");
+         replace_all(o, "r.tpc = ", sync + "r.tpc = ");
++        replace_all(o, "VU0_EXIT(", sync + "VU0_EXIT(");
+     }
+     return o;
+ }
+@@ -496,6 +499,11 @@ std::string generate(const Program &p, std::string &name) {
+         if (ps2::vu::branch_in_delay_slot(p.code.data(), kMask, pc)) l.supported = false;
+         for (const std::uint32_t latency : {7u, 13u})
+             replace_all(l.code, std::format("fl.end_q(r, qb, {}u)", latency), std::format("fl.end_q(r, qb, {}u)", ps2::vu::q_delay(p.code.data(), kMask, pc, latency)));
++        if (g_vu0) {
++            // VU1-only instructions leave compiled VU0 code for the exact runner
++            if (l.code.find("vu::top(") != std::string::npos || l.code.find("vu::itop(") != std::string::npos || l.code.find("vu::kick(") != std::string::npos) l.supported = false;
++            replace_all(l.code, "qword(mem, ", "qword0(mem, ");
++        }
+         any_status = any_status || l.reads_status;
+         any_flags = any_flags || l.reads_flags;
+         any_q = any_q || l.code.find("fl.end_q(") != std::string::npos;
+@@ -567,12 +575,30 @@ std::string generate(const Program &p, std::string &name) {
+     std::set<int> shadowed;
+     for (std::uint32_t pc : pcs)
+         for (int reg : upper(word(p.code, pc + 4), true).shadow_reads) shadowed.insert(reg);
+-    name = std::format("vu1_{:016X}", p.key);
++    name = g_vu0 ? std::format("vu0_{:016X}", p.key) : std::format("vu1_{:016X}", p.key);
+     std::string o = std::format("void {}(Vu0Regs &r, std::uint8_t *mem) {{\n    FlagPipe fl;\n    fl.start(r);\n    bool pend = false, pendj = false, ending = false;\n    std::uint32_t jpc = 0;\n    (void)pend;\n    (void)pendj;\n    (void)ending;\n    (void)jpc;\n",
+                                 name);
++    // VU0: a pair right after a branch, jump or E bit is a delay slot; compiled code is entered and
++    // left only at other pairs, so the exact runner resumes there with npc = pc + 8 and no pending branch.
++    const auto slot = [&](std::uint32_t pc) {
++        const std::uint32_t prev = (pc - 8u) & kMask;
++        return in.count(prev) && (lowers[prev].branch || lowers[prev].jump || (word(p.code, prev + 4) & 0x40000000u));
++    };
++    const auto at = [&](std::uint32_t pc) { return std::format("vu::vu0_pack({}u, {}u)", pc, (pc + 8u) & kMask); };
++    if (g_vu0)
++        o = std::format("std::uint64_t {}(Vu0Regs &r, std::uint8_t *mem, FlagPipe &fl, std::uint32_t start, std::uint32_t tend, const std::uint8_t *heads) {{\n"
++                        "    const std::uint32_t t0 = fl.t;\n    (void)t0;\n    (void)tend;\n    (void)heads;\n"
++                        "    bool pend = false, pendj = false, ending = false;\n    std::uint32_t jpc = 0;\n    (void)pend;\n    (void)pendj;\n    (void)ending;\n    (void)jpc;\n",
++                        name);
+     if (!delay.empty()) o += "    std::uint16_t bk = 0, next_bk = 0;\n    unsigned bi = 0;\n    (void)bk;\n    (void)next_bk;\n    (void)bi;\n";
+     for (int reg : shadowed) o += std::format("    v4u {} = vfix(vload({}));\n", shadow(reg), raw(reg));
+-    o += std::format("    goto {};\n", label(p.entry & kMask));
++    if (g_vu0) {
++        o += "    goto L_SW;\nL_SW:\n    switch (start) {\n";
++        for (std::uint32_t pc : pcs)
++            if ((pc == (p.entry & kMask) || targets.count(pc)) && !slot(pc)) o += std::format("    case {}u: goto {};\n", pc, label(pc));
++        o += std::format("    default: return vu::kVu0NotRun | vu::vu0_pack(start, (start + 8u) & {}u);\n    }}\n", kMask);
++    } else
++        o += std::format("    goto {};\n", label(p.entry & kMask));
+     for (std::uint32_t pc : pcs) {
+         const std::uint32_t lo = word(p.code, pc), hi = word(p.code, pc + 4);
+         bool out_live = false;
+@@ -590,13 +616,25 @@ std::string generate(const Program &p, std::string &name) {
+             }
+         }
+         if (hi & 0x80000000u) body += std::format("r.i = {}u; ", lo);
+-        else if (!l.supported) body += std::format("vu::interpret(1, {}u); return; ", pc);
++        else if (!l.supported && !g_vu0) body += std::format("vu::interpret(1, {}u); return; ", pc);
+         else body += lcode;
+         if (keep_bk.count(pc)) body += "bk = next_bk; ";
+         if (set_bi.count(pc)) body += std::format("bi = {}u; ", std::max(def[pc], 0));
+         body += u.post;
+         if (!(hi & 0x80000000u) && l.supported) body += l.after_upper;
+-        o += std::format("{}: {{ ++fl.t; ", label(pc));
++        if (g_vu0 && !(hi & 0x80000000u) && !l.supported) {
++            // the exact runner runs this pair; from a delay slot it also takes the pending branch or end
++            const std::uint32_t prev = (pc - 8u) & kMask;
++            std::string next = std::format("{}u", (pc + 8u) & kMask), ends = "0ull";
++            if (in.count(prev) && lowers[prev].branch) next = std::format("(pend ? {}u : {}u)", lowers[prev].target & kMask, (pc + 8u) & kMask);
++            if (in.count(prev) && lowers[prev].jump) next = std::format("(pendj ? jpc : {}u)", (pc + 8u) & kMask);
++            if (in.count(prev) && (word(p.code, prev + 4) & 0x40000000u)) ends = "vu::kVu0Ending";
++            o += std::format("{}: {{ VU0_EXIT({} | vu::vu0_pack({}u, {})); }}\n", label(pc), ends, pc, next);
++            continue;
++        }
++        if (g_vu0 && (pc == (p.entry & kMask) || targets.count(pc)) && !slot(pc))
++            o += std::format("{}: if (fl.t != t0 && (fl.t >= tend || heads[{}u])) {{ VU0_EXIT({}); }}\n", label(pc), (pc >> 3) & 511u, at(pc));
++        o += g_vu0 && (pc == (p.entry & kMask) || targets.count(pc)) && !slot(pc) ? std::string("{ ++fl.t; ") : std::format("{}: {{ ++fl.t; ", label(pc));
+         // waits count toward the clip flags only
+         if (any_clip)
+             if (const std::uint32_t wait = ps2::vu::stall(p.code.data(), kMask, pc)) o += std::format("fl.stalls += {}u; ", wait);
+@@ -622,15 +660,15 @@ std::string generate(const Program &p, std::string &name) {
+             if (phi & 0x40000000u) {
+                 const std::string after = std::format("{}u", (pc + 8u) & kMask);
+                 const std::string tpc = pl.branch ? std::format("pend ? {}u : {}", pl.target & kMask, after) : pl.jump ? "pendj ? jpc : " + after : after;
+-                o += std::format("    if (ending) {{ r.tpc = {}; return; }}\n", tpc);
++                o += g_vu0 ? std::format("    if (ending) {{ r.tpc = {}; return vu::kVu0Ended; }}\n", tpc) : std::format("    if (ending) {{ r.tpc = {}; return; }}\n", tpc);
+             }
+             if (pl.branch) o += std::format("    if (pend) {{ pend = false; goto {}; }}\n", label(pl.target));
+             if (pl.jump) o += "    if (pendj) { pendj = false; goto dispatch; }\n";
+         }
+         const std::uint32_t next = (pc + 8u) & kMask;
+-        if (!in.count(next)) o += std::format("    vu::interpret(1, {}u);\n    return;\n", next);
++        if (!in.count(next)) o += g_vu0 ? std::format("    {{ VU0_EXIT({}); }}\n", at(next)) : std::format("    vu::interpret(1, {}u);\n    return;\n", next);
+     }
+-    o += "dispatch:\n    vu::interpret(1, jpc);\n    return;\n}\n\n";
++    o += g_vu0 ? std::format("dispatch:\n    {{ VU0_EXIT(vu::vu0_pack(jpc, (jpc + 8u) & {}u)); }}\n}}\n\n", kMask) : "dispatch:\n    vu::interpret(1, jpc);\n    return;\n}\n\n";
+     if (any_q) {
+         replace_all(o, "vu::interpret(", "fl.flush_q(r); vu::interpret(");
+         replace_all(o, "r.tpc = ", "fl.flush_q(r); r.tpc = ");
+@@ -645,6 +683,15 @@ int main(int argc, char **argv) {
+         std::fprintf(stderr, "usage: vurecomp <recorded programs dir> <out dir>\n");
+         return 1;
+     }
++    if (std::string(argv[1]) == "--vu0") {
++        if (argc < 4) {
++            std::fprintf(stderr, "usage: vurecomp --vu0 <recorded VU0 programs dir> <out dir>\n");
++            return 1;
++        }
++        g_vu0 = true;
++        kMask = 4095u;
++        ++argv;
++    }
+     const fs::path in_dir = argv[1], out_dir = argv[2];
+     std::vector<Program> programs;
+     for (const auto &e : fs::directory_iterator(in_dir)) {
+@@ -666,7 +713,7 @@ int main(int argc, char **argv) {
+     std::set<std::uint64_t> keys;
+     for (const Program &p : programs) keys.insert(p.key);
+     const std::size_t recorded = programs.size();
+-    for (std::size_t i = 0; i < recorded; ++i) {
++    for (std::size_t i = 0; i < (g_vu0 ? 0 : recorded); ++i) {
+         std::set<std::uint32_t> targets;
+         for (std::uint32_t pc : ps2::vu::reachable(programs[i].code.data(), kMask, programs[i].entry)) {
+             const std::uint32_t lo = word(programs[i].code, pc), hi = word(programs[i].code, pc + 4);
+@@ -684,18 +731,30 @@ int main(int argc, char **argv) {
+     std::sort(programs.begin(), programs.end(), [](const Program &a, const Program &b) { return a.key < b.key; });
+     fs::create_directories(out_dir);
+     for (const auto &e : fs::directory_iterator(out_dir))
+-        if (e.path().filename().string().rfind("vu1_", 0) == 0) fs::remove(e.path());
++        if (e.path().filename().string().rfind(g_vu0 ? "vu0_" : "vu1_", 0) == 0) fs::remove(e.path());
+     const std::size_t per_file = 16;
+     std::vector<std::string> names;
+     for (std::size_t first = 0; first < programs.size(); first += per_file) {
+         std::string text = "#include \"ps2/vu_ops.hpp\"\n\nnamespace gen {\n\nusing namespace ps2;\nusing namespace ps2::vuops;\n\n";
++        if (g_vu0) text += "#define VU0_EXIT(x) return (x)\n\n";
+         for (std::size_t i = first; i < std::min(programs.size(), first + per_file); ++i) {
+             std::string name;
+             text += generate(programs[i], name);
+             names.push_back(name);
+         }
+         text += "}\n";
+-        std::ofstream(out_dir / std::format("vu1_{:03}.cpp", first / per_file)) << text;
++        std::ofstream(out_dir / (g_vu0 ? std::format("vu0_{:03}.cpp", first / per_file) : std::format("vu1_{:03}.cpp", first / per_file))) << text;
++    }
++    if (g_vu0) {
++        std::string table = "#include \"ps2/vu_ops.hpp\"\n\nnamespace gen {\n";
++        for (const auto &n : names) table += std::format("std::uint64_t {}(ps2::Vu0Regs &r, std::uint8_t *mem, ps2::vuops::FlagPipe &fl, std::uint32_t start, std::uint32_t tend, const std::uint8_t *heads);\n", n);
++        table += "\nconst ps2::vu::Vu0Program kVu0Programs[] = {\n";
++        for (std::size_t i = 0; i < programs.size(); ++i) table += std::format("    {{0x{:016X}ull, {}}},\n", programs[i].key, names[i]);
++        if (programs.empty()) table += "    {0, nullptr},\n";
++        table += std::format("}};\n\n}}\n\nvoid register_generated_vu0() {{ ps2::vu::register_vu0_programs(gen::kVu0Programs, {}u); }}\n", programs.size());
++        std::ofstream(out_dir / "vu0_table.cpp") << table;
++        std::printf("%zu VU0 programs\n", programs.size());
++        return 0;
+     }
+     std::string table = "#include \"ps2/vu_ops.hpp\"\n\nnamespace gen {\n";
+     for (const auto &n : names) table += std::format("void {}(ps2::Vu0Regs &r, std::uint8_t *mem);\n", n);
+diff --git a/runtime/include/ps2/vu_ops.hpp b/runtime/include/ps2/vu_ops.hpp
+index d98afb7..512731b 100644
+--- a/runtime/include/ps2/vu_ops.hpp
++++ b/runtime/include/ps2/vu_ops.hpp
+@@ -28,6 +28,27 @@ struct Program {
+ 
+ void register_programs(const Program *programs, std::uint32_t count);
+ 
++}
++
++namespace ps2::vuops { struct FlagPipe; }
++
++namespace ps2::vu {
++
++// deadlocked-recomp 0018: VU0 programs compiled by vurecomp --vu0. A call starts at `start` (the
++// entry or a branch target, else it returns at once), shares the exact runner's flag/Q pipe, and
++// returns where the exact runner should go on: bits 0-15 the next pair, 16-31 the pair after it,
++// bit 32 set when the program ended (r.tpc holds the end), bit 33 when nothing ran. It stops at a
++// branch target once the pipe time reaches `tend` or the target is marked in `heads` (512 bytes).
++using Vu0ProgramFn = std::uint64_t (*)(Vu0Regs &r, std::uint8_t *mem, vuops::FlagPipe &fl, std::uint32_t start, std::uint32_t tend, const std::uint8_t *heads);
++// bit 34: the next pair is the delay slot of an E bit (the program ends after it).
++constexpr std::uint64_t kVu0Ended = 1ull << 32, kVu0NotRun = 1ull << 33, kVu0Ending = 1ull << 34;
++inline std::uint64_t vu0_pack(std::uint32_t pc, std::uint32_t npc) { return pc | (static_cast<std::uint64_t>(npc) << 16); }
++struct Vu0Program {
++    std::uint64_t key;
++    Vu0ProgramFn function;
++};
++void register_vu0_programs(const Vu0Program *programs, std::uint32_t count);
++
+ inline std::uint32_t lower_major(std::uint32_t lo) { return lo >> 25; }
+ // Flag reads bypass the one-instruction VI delay seen by branch operands.
+ inline bool branch_delay_exempt(std::uint32_t lo) {
+@@ -569,6 +590,8 @@ struct FlagPipe {
+ };
+ 
+ PS2_VU_INLINE std::uint8_t *qword(std::uint8_t *mem, std::uint32_t index) { return mem + (index & 1023u) * 16u; }
++// deadlocked-recomp 0018: VU0 data memory, 4 KB (256 qwords, as the exact runner wraps it)
++PS2_VU_INLINE std::uint8_t *qword0(std::uint8_t *mem, std::uint32_t index) { return mem + (index & 255u) * 16u; }
+ PS2_VU_INLINE void set_vi(Vu0Regs &r, unsigned i, std::uint32_t v) {
+     if (i) r.vi[i] = static_cast<std::uint16_t>(v);
+ }

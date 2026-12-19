@@ -1,0 +1,111 @@
+diff --git a/runtime/src/gs/gs.cpp b/runtime/src/gs/gs.cpp
+index 9d56cbc..e7663af 100644
+--- a/runtime/src/gs/gs.cpp
++++ b/runtime/src/gs/gs.cpp
+@@ -19,6 +19,7 @@
+ #include <functional>
+ #include <mutex>
+ #include <cstdio>
++#include <ctime>
+ #include <cmath>
+ #include <cstdlib>
+ #include <cstring>
+@@ -189,11 +190,28 @@ void forget(const DownloadKey &key) {
+     std::erase_if(g_download_cache, [&](const CachedDownload &c) { return c.key == key; });
+ }
+ 
++// deadlocked-recomp (diag): PS2_DL_TRACE=1 logs every GS local->host download (mono ns, rect, bytes, path, ms).
++static bool dl_trace() { static const bool on = std::getenv("PS2_DL_TRACE") != nullptr; return on; }
++static std::uint64_t dl_now() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return std::uint64_t(t.tv_sec) * 1000000000ull + std::uint64_t(t.tv_nsec); }
+ #ifdef PS2_GPU
+ std::vector<std::pair<std::uint32_t, std::uint32_t>> g_seen_ranges;
+ std::uint32_t g_transfer_serial = 0, g_stale_first = 0, g_stale_bytes = 0;
+ bool g_transfer_stale = false;
+ 
++// Unwrapped byte address read_pixel reads for (x, y) (it then wraps it to GS memory).
++std::uint32_t pixel_byte_address(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y) {
++    switch (psm) {
++    case PSMZ32: case PSMZ24: return page_address(bp, bw, x, y, 64, 32) + g_offz32[y & 31][x & 63];
++    case PSMCT16: return page_address(bp, bw, x, y, 64, 64) + g_off16[y & 63][x & 63];
++    case PSMCT16S: return page_address(bp, bw, x, y, 64, 64) + g_off16s[y & 63][x & 63];
++    case PSMZ16: return page_address(bp, bw, x, y, 64, 64) + g_offz16[y & 63][x & 63];
++    case PSMZ16S: return page_address(bp, bw, x, y, 64, 64) + g_offz16s[y & 63][x & 63];
++    case PSMT8: return page_address(bp, bw, x, y, 128, 64) + g_off8[y & 63][x & 127];
++    case PSMT4: return page_address(bp, bw, x, y, 128, 128) + g_off4[y & 127][x & 127] / 2;
++    default: return page_address(bp, bw, x, y, 64, 32) + g_off32[y & 31][x & 63];
++    }
++}
++
+ void download_source(const State &s) {
+     const std::uint32_t sbp = static_cast<std::uint32_t>(s.bitbltbuf) & 0x3FFFu, sbw = static_cast<std::uint32_t>(s.bitbltbuf >> 16) & 0x3Fu;
+     const std::uint32_t spsm = static_cast<std::uint32_t>(s.bitbltbuf >> 24) & 0x3Fu;
+@@ -205,8 +223,46 @@ void download_source(const State &s) {
+     const std::uint32_t end = page_address(sbp, sbw, x + w - 1, y + h - 1, pw, ph) + 8192;
+     ++g_transfer_serial;
+     g_transfer_stale = false;
++    const std::uint64_t t0 = dl_trace() ? dl_now() : 0;
++    // deadlocked-recomp 0070: a small rectangle at the top of GS memory (bp 16368-16383, the game's 8x8-64x64 readbacks
++    // in arena frames 4241/4242, 25-34 per frame) has its whole-page range run past 4 MB, which used to download all
++    // 4 MB each time (0.6 ms of GPU sync + copy apiece; the emulation thread then waited ~18 ms on the backlog). The
++    // bytes it reads are found exactly from the pixel addresses; if none wraps, only that span (256-byte aligned) is
++    // downloaded. A rectangle that really wraps still takes the full download. PS2_DL_TIGHT=0 = old behaviour.
++    std::uint32_t tight_first = first, tight_end = end;
++    static const bool tight = [] { const char *e = std::getenv("PS2_DL_TIGHT"); return !e || e[0] != '0'; }();
++    if (tight && w && h && x + w <= 2048 && y + h <= 2048 && end > kMemorySize && first < kMemorySize) {
++        std::uint32_t lo = ~0u, hi = 0;
++        for (std::uint32_t yy = y; yy < y + h; ++yy)
++            for (std::uint32_t xx = x; xx < x + w; ++xx) {
++                const std::uint32_t a = pixel_byte_address(spsm, sbp, sbw, xx, yy);
++                lo = std::min(lo, a);
++                hi = std::max(hi, a + 4u);
++            }
++        if (hi <= kMemorySize) {
++            tight_first = lo & ~255u;
++            tight_end = std::min<std::uint32_t>((hi + 255u) & ~255u, kMemorySize);
++        }
++    }
++    if (tight_end <= kMemorySize && tight_end != end) {
++        const std::pair<std::uint32_t, std::uint32_t> range{tight_first, tight_end - tight_first};
++        if (queue::active() && std::find(g_seen_ranges.begin(), g_seen_ranges.end(), range) != g_seen_ranges.end()) {
++            gpu::download_async(g_memory, tight_first, tight_end - tight_first, g_transfer_serial);
++            g_transfer_stale = true;
++            g_stale_first = tight_first;
++            g_stale_bytes = tight_end - tight_first;
++            if (t0) std::fprintf(stderr, "[dl] %llu src psm %u bp %u bw %u rect %u,%u %ux%u TIGHT-ASYNC %u bytes %.3f ms\n", (unsigned long long)t0, spsm, sbp, sbw, x, y, w, h, tight_end - tight_first, (dl_now() - t0) / 1e6);
++            return;
++        }
++        gpu::download(g_memory, tight_first, tight_end - tight_first);
++        g_seen_ranges.push_back(range);
++        if (g_seen_ranges.size() > 8) g_seen_ranges.erase(g_seen_ranges.begin());
++        if (t0) std::fprintf(stderr, "[dl] %llu src psm %u bp %u bw %u rect %u,%u %ux%u TIGHT %u bytes %.3f ms\n", (unsigned long long)t0, spsm, sbp, sbw, x, y, w, h, tight_end - tight_first, (dl_now() - t0) / 1e6);
++        return;
++    }
+     if (!w || !h || x + w > 2048 || y + h > 2048 || end > kMemorySize) {
+         gpu::download(g_memory);
++        if (t0) std::fprintf(stderr, "[dl] %llu src psm %u bp %u bw %u rect %u,%u %ux%u FULL %.3f ms\n", (unsigned long long)t0, spsm, sbp, sbw, x, y, w, h, (dl_now() - t0) / 1e6);
+         return;
+     }
+     const std::pair<std::uint32_t, std::uint32_t> range{first, end - first};
+@@ -215,9 +271,11 @@ void download_source(const State &s) {
+         g_transfer_stale = true;
+         g_stale_first = first;
+         g_stale_bytes = end - first;
++        if (t0) std::fprintf(stderr, "[dl] %llu src psm %u bp %u bw %u rect %u,%u %ux%u ASYNC %u bytes %.3f ms\n", (unsigned long long)t0, spsm, sbp, sbw, x, y, w, h, end - first, (dl_now() - t0) / 1e6);
+         return;
+     }
+     gpu::download(g_memory, first, end - first);
++    if (t0) std::fprintf(stderr, "[dl] %llu src psm %u bp %u bw %u rect %u,%u %ux%u SYNC %u bytes %.3f ms\n", (unsigned long long)t0, spsm, sbp, sbw, x, y, w, h, end - first, (dl_now() - t0) / 1e6);
+     g_seen_ranges.push_back(range);
+     if (g_seen_ranges.size() > 8) g_seen_ranges.erase(g_seen_ranges.begin());
+ }
+@@ -1015,8 +1073,10 @@ void read_image(std::uint8_t *data, std::uint32_t qwords) {
+     }
+     const std::uint32_t seen = g_downloads.load();
+     const std::uintptr_t target = reinterpret_cast<std::uintptr_t>(data);
++    const std::uint64_t t0 = dl_trace() ? dl_now() : 0;
+     queue::post(queue::kDownload, qwords, 0, &target, sizeof target);
+     while (g_downloads.load() == seen) queue::wait(g_downloads, seen);
++    if (t0) std::fprintf(stderr, "[dl] %llu emu wait %u qw off %u %.3f ms\n", (unsigned long long)t0, qwords, key.offset, (dl_now() - t0) / 1e6);
+     remember(key, data, bytes);
+ }
+ 

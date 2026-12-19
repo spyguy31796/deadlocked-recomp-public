@@ -1,0 +1,411 @@
+diff --git a/runtime/include/ps2/vu.hpp b/runtime/include/ps2/vu.hpp
+--- a/runtime/include/ps2/vu.hpp
++++ b/runtime/include/ps2/vu.hpp
+@@ -2,6 +2,7 @@
+ 
+ #include "cpu.hpp"
+ #include "fpu.hpp"
++#include "vfp.hpp"
+ 
+ #include <cstdint>
+ 
+@@ -54,36 +55,53 @@
+     v.acc = r;
+ }
+ 
+-inline void add(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+-    arith(v, dest, fd, [&](int i) { return fp::add(v.vf[fs].w[i], v.vf[ft].w[i]); });
+-}
+-inline void addbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+-    arith(v, dest, fd, [&](int i) { return fp::add(v.vf[fs].w[i], t); });
+-}
+-inline void sub(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+-    arith(v, dest, fd, [&](int i) { return fp::sub(v.vf[fs].w[i], v.vf[ft].w[i]); });
+-}
+-inline void subbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+-    arith(v, dest, fd, [&](int i) { return fp::sub(v.vf[fs].w[i], t); });
+-}
+-inline void mul(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+-    arith(v, dest, fd, [&](int i) { return fp::mul(v.vf[fs].w[i], v.vf[ft].w[i]); });
+-}
+-inline void mulbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+-    arith(v, dest, fd, [&](int i) { return fp::mul(v.vf[fs].w[i], t); });
+-}
+-inline void madd(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+-    arith(v, dest, fd, [&](int i) { return fp::add(v.acc.w[i], fp::mul(v.vf[fs].w[i], v.vf[ft].w[i])); });
+-}
+-inline void maddbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+-    arith(v, dest, fd, [&](int i) { return fp::add(v.acc.w[i], fp::mul(v.vf[fs].w[i], t)); });
+-}
+-inline void msub(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+-    arith(v, dest, fd, [&](int i) { return fp::sub(v.acc.w[i], fp::mul(v.vf[fs].w[i], v.vf[ft].w[i])); });
+-}
+-inline void msubbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+-    arith(v, dest, fd, [&](int i) { return fp::sub(v.acc.w[i], fp::mul(v.vf[fs].w[i], t)); });
++// deadlocked-recomp 0076: COP2 macro arithmetic on all four lanes at once with vuops::vmulf/vaddf, which give
++// fp::mul/fp::add's results bit for bit (0023/0027/0052; PS2_VU0_CHECK-verified in compiled VU0 code). The lanes
++// outside dest are computed and dropped (fp:: has no side effects); MAC/status come from the dest lanes as before.
++namespace mv {
++using vuops::v4u;
++inline v4u mask(unsigned dest) { return (v4u)((v4u{8u, 4u, 2u, 1u} & vuops::vsplat(dest)) != 0u); }
++inline void flags(Vu0Regs &v, v4u x, unsigned dest) {
++    // macro_flags on the dest lanes of x (MAC bits 8-11 are never set, so status bit 2 never is either)
++    const v4u lane = v4u{8u, 4u, 2u, 1u} & vuops::vsplat(dest);
++    const v4u c = ((v4u)((x & 0x7F800000u) == 0u) & lane) | (((v4u)((x & 0x80000000u) != 0u) & lane) << 4) |
++                  (((v4u)((x & 0x7FFFFFFFu) == 0x7FFFFFFFu) & lane) << 12);
++    const std::uint32_t mac = c[0] | c[1] | c[2] | c[3];
++    v.mac = mac;
++    std::uint32_t status = v.status & 0xFF0u;
++    if (mac & 0x000Fu) status |= 0x1u;
++    if (mac & 0x00F0u) status |= 0x2u;
++    if (mac & 0xF000u) status |= 0x8u;
++    status |= (status & 0xFu) << 6;
++    v.status = (status & ~0x30u) | (v.status & 0x30u);
+ }
++inline void put(Vu0Regs &v, unsigned dest, unsigned fd, v4u x) {
++    flags(v, x, dest);
++    if (fd) vuops::vstore(v.vf[fd], vuops::vsel(vuops::vload(v.vf[fd]), x, mask(dest)));
++}
++inline void put_acc(Vu0Regs &v, unsigned dest, v4u x) {
++    flags(v, x, dest);
++    vuops::vstore(v.acc, vuops::vsel(vuops::vload(v.acc), x, mask(dest)));
++}
++inline v4u f(const Vu0Regs &v, unsigned i) { return vuops::vload(v.vf[i]); }
++inline v4u a(const Vu0Regs &v) { return vuops::vload(v.acc); }
++inline v4u s(std::uint32_t t) { return vuops::vsplat(t); }
++using vuops::vaddf;
++using vuops::vmulf;
++using vuops::vsubf;
++}
++
++inline void add(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) { mv::put(v, dest, fd, mv::vaddf(mv::f(v, fs), mv::f(v, ft))); }
++inline void addbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) { mv::put(v, dest, fd, mv::vaddf(mv::f(v, fs), mv::s(t))); }
++inline void sub(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) { mv::put(v, dest, fd, mv::vsubf(mv::f(v, fs), mv::f(v, ft))); }
++inline void subbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) { mv::put(v, dest, fd, mv::vsubf(mv::f(v, fs), mv::s(t))); }
++inline void mul(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) { mv::put(v, dest, fd, mv::vmulf(mv::f(v, fs), mv::f(v, ft))); }
++inline void mulbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) { mv::put(v, dest, fd, mv::vmulf(mv::f(v, fs), mv::s(t))); }
++inline void madd(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) { mv::put(v, dest, fd, mv::vaddf(mv::a(v), mv::vmulf(mv::f(v, fs), mv::f(v, ft)))); }
++inline void maddbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) { mv::put(v, dest, fd, mv::vaddf(mv::a(v), mv::vmulf(mv::f(v, fs), mv::s(t)))); }
++inline void msub(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) { mv::put(v, dest, fd, mv::vsubf(mv::a(v), mv::vmulf(mv::f(v, fs), mv::f(v, ft)))); }
++inline void msubbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) { mv::put(v, dest, fd, mv::vsubf(mv::a(v), mv::vmulf(mv::f(v, fs), mv::s(t)))); }
++
+ inline void max(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+     apply(v, dest, fd, [&](int i) { return fp::max(v.vf[fs].w[i], v.vf[ft].w[i]); });
+ }
+@@ -97,54 +115,22 @@
+     apply(v, dest, fd, [&](int i) { return fp::min(v.vf[fs].w[i], t); });
+ }
+ 
+-inline void adda(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
+-    arith_acc(v, dest, [&](int i) { return fp::add(v.vf[fs].w[i], v.vf[ft].w[i]); });
+-}
+-inline void addabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
+-    arith_acc(v, dest, [&](int i) { return fp::add(v.vf[fs].w[i], t); });
+-}
+-inline void suba(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
+-    arith_acc(v, dest, [&](int i) { return fp::sub(v.vf[fs].w[i], v.vf[ft].w[i]); });
+-}
+-inline void subabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
+-    arith_acc(v, dest, [&](int i) { return fp::sub(v.vf[fs].w[i], t); });
+-}
+-inline void mula(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
+-    arith_acc(v, dest, [&](int i) { return fp::mul(v.vf[fs].w[i], v.vf[ft].w[i]); });
+-}
+-inline void mulabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
+-    arith_acc(v, dest, [&](int i) { return fp::mul(v.vf[fs].w[i], t); });
+-}
+-inline void madda(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
+-    arith_acc(v, dest, [&](int i) { return fp::add(v.acc.w[i], fp::mul(v.vf[fs].w[i], v.vf[ft].w[i])); });
+-}
+-inline void maddabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
+-    arith_acc(v, dest, [&](int i) { return fp::add(v.acc.w[i], fp::mul(v.vf[fs].w[i], t)); });
+-}
+-inline void msuba(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
+-    arith_acc(v, dest, [&](int i) { return fp::sub(v.acc.w[i], fp::mul(v.vf[fs].w[i], v.vf[ft].w[i])); });
+-}
+-inline void msubabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
+-    arith_acc(v, dest, [&](int i) { return fp::sub(v.acc.w[i], fp::mul(v.vf[fs].w[i], t)); });
+-}
+-
+-inline void opmula(Vu0Regs &v, unsigned fs, unsigned ft) {
+-    const Reg128 s = v.vf[fs], t = v.vf[ft];
+-    v.acc.w[0] = fp::mul(s.w[1], t.w[2]);
+-    v.acc.w[1] = fp::mul(s.w[2], t.w[0]);
+-    v.acc.w[2] = fp::mul(s.w[0], t.w[1]);
+-    macro_flags(v, v.acc, 14u);
+-}
+-
+-inline void opmsub(Vu0Regs &v, unsigned fd, unsigned fs, unsigned ft) {
+-    const Reg128 s = v.vf[fs], t = v.vf[ft];
+-    Reg128 r = v.vf[fd];
+-    r.w[0] = fp::sub(v.acc.w[0], fp::mul(s.w[1], t.w[2]));
+-    r.w[1] = fp::sub(v.acc.w[1], fp::mul(s.w[2], t.w[0]));
+-    r.w[2] = fp::sub(v.acc.w[2], fp::mul(s.w[0], t.w[1]));
+-    macro_flags(v, r, 14u);
+-    if (fd) v.vf[fd] = r;
+-}
++inline void adda(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) { mv::put_acc(v, dest, mv::vaddf(mv::f(v, fs), mv::f(v, ft))); }
++inline void addabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) { mv::put_acc(v, dest, mv::vaddf(mv::f(v, fs), mv::s(t))); }
++inline void suba(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) { mv::put_acc(v, dest, mv::vsubf(mv::f(v, fs), mv::f(v, ft))); }
++inline void subabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) { mv::put_acc(v, dest, mv::vsubf(mv::f(v, fs), mv::s(t))); }
++inline void mula(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) { mv::put_acc(v, dest, mv::vmulf(mv::f(v, fs), mv::f(v, ft))); }
++inline void mulabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) { mv::put_acc(v, dest, mv::vmulf(mv::f(v, fs), mv::s(t))); }
++inline void madda(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) { mv::put_acc(v, dest, mv::vaddf(mv::a(v), mv::vmulf(mv::f(v, fs), mv::f(v, ft)))); }
++inline void maddabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) { mv::put_acc(v, dest, mv::vaddf(mv::a(v), mv::vmulf(mv::f(v, fs), mv::s(t)))); }
++inline void msuba(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) { mv::put_acc(v, dest, mv::vsubf(mv::a(v), mv::vmulf(mv::f(v, fs), mv::f(v, ft)))); }
++inline void msubabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) { mv::put_acc(v, dest, mv::vsubf(mv::a(v), mv::vmulf(mv::f(v, fs), mv::s(t)))); }
++
++// OPMULA/OPMSUB: xyz = s.yzx * t.zxy (w lane computed and dropped).
++inline vuops::v4u yzx(vuops::v4u x) { return __builtin_shufflevector(x, x, 1, 2, 0, 3); }
++inline vuops::v4u zxy(vuops::v4u x) { return __builtin_shufflevector(x, x, 2, 0, 1, 3); }
++inline void opmula(Vu0Regs &v, unsigned fs, unsigned ft) { mv::put_acc(v, 14u, mv::vmulf(yzx(mv::f(v, fs)), zxy(mv::f(v, ft)))); }
++inline void opmsub(Vu0Regs &v, unsigned fd, unsigned fs, unsigned ft) { mv::put(v, 14u, fd, mv::vsubf(mv::a(v), mv::vmulf(yzx(mv::f(v, fs)), zxy(mv::f(v, ft))))); }
+ 
+ inline void abs(Vu0Regs &v, unsigned dest, unsigned ft, unsigned fs) {
+     apply(v, dest, ft, [&](int i) { return v.vf[fs].w[i] & fp::kAbs; });
+diff --git a/runtime/include/ps2/vu_ops.hpp b/runtime/include/ps2/vu_ops.hpp
+--- a/runtime/include/ps2/vu_ops.hpp
++++ b/runtime/include/ps2/vu_ops.hpp
+@@ -3,6 +3,7 @@
+ #include "cpu.hpp"
+ #include "fpu.hpp"
+ #include "vu.hpp"
++#include "vfp.hpp"
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -11,7 +12,9 @@
+ #include <cstdlib>
+ #include <vector>
+ 
++#ifndef PS2_VU_INLINE
+ #define PS2_VU_INLINE inline __attribute__((always_inline))
++#endif
+ 
+ namespace ps2::vu {
+ 
+@@ -405,18 +408,6 @@
+ PS2_VU_INLINE std::uint32_t max(std::uint32_t a, std::uint32_t b) { return fp::max(a, b); }
+ PS2_VU_INLINE std::uint32_t min(std::uint32_t a, std::uint32_t b) { return fp::min(a, b); }
+ 
+-typedef std::uint32_t v4u __attribute__((vector_size(16)));
+-typedef std::int32_t v4i __attribute__((vector_size(16)));
+-typedef float v4f __attribute__((vector_size(16)));
+-
+-PS2_VU_INLINE v4u vload(const Reg128 &r) {
+-    v4u v;
+-    std::memcpy(&v, &r, 16);
+-    return v;
+-}
+-PS2_VU_INLINE void vstore(Reg128 &r, v4u v) { std::memcpy(&r, &v, 16); }
+-PS2_VU_INLINE v4u vsplat(std::uint32_t x) { return v4u{x, x, x, x}; }
+-PS2_VU_INLINE v4u vsel(v4u old, v4u now, v4u mask) { return (now & mask) | (old & ~mask); }
+ PS2_VU_INLINE v4u vfix(v4u x) {
+     const v4i clamped = __builtin_elementwise_min((v4i)(x & 0x7FFFFFFFu), (v4i){0x7F7FFFFF, 0x7F7FFFFF, 0x7F7FFFFF, 0x7F7FFFFF});
+     const v4i normal = (v4f)clamped >= (v4f)(v4i){0x00800000, 0x00800000, 0x00800000, 0x00800000};
+@@ -438,87 +429,6 @@
+ PS2_VU_INLINE v4u vmul(v4u a, v4u b) { return vmuln(vfix(a), vfix(b)); }
+ PS2_VU_INLINE v4u vmadd(v4u acc, v4u a, v4u b) { return vmaddn(vfix(acc), vfix(a), vfix(b)); }
+ PS2_VU_INLINE v4u vmsub(v4u acc, v4u a, v4u b) { return vmsubn(vfix(acc), vfix(a), vfix(b)); }
+-// deadlocked-recomp 0023: the exact runner's PS2 float rules (fp::, truncating) lane by lane, for
+-// vurecomp --vu0 so compiled VU0 code matches it bit for bit. Operands already went through vfix.
+-// deadlocked-recomp 0027: fp::add/sub/mul in plain SSE2 float lanes with the same results.
+-// Host float rounds to nearest; the exact rounding error (TwoSum / Dekker TwoProduct) tells
+-// whether that rounded away from zero, in which case the truncated result is one ulp lower.
+-// fp::add first truncates the smaller operand at half an ulp of the larger (one guard bit).
+-// Lanes with exponent-255 inputs, or results near overflow or underflow, take the scalar path.
+-PS2_VU_INLINE bool vfp_any(v4i m) { return (m[0] | m[1] | m[2] | m[3]) != 0; }
+-PS2_VU_INLINE v4u vfp_flush(v4u x) { return x & ((v4u)((x & 0x7F800000u) != 0u) | 0x80000000u); }
+-PS2_VU_INLINE v4u vfp_trunc(v4f p, v4f e) {
+-    // p rounded away from zero when e is nonzero with the opposite sign
+-    const v4u pu = (v4u)p, eu = (v4u)e;
+-    const v4u away = (v4u)(((pu ^ eu) & 0x80000000u) != 0u) & (v4u)((eu & 0x7FFFFFFFu) != 0u);
+-    v4u r = pu + away;  // away is all-ones, so this subtracts one from the magnitude bits
+-    return vfp_flush(r);
+-}
+-PS2_VU_INLINE bool vfp_odd(v4u a, v4u b, v4f p) {
+-    const v4u ea = a & 0x7F800000u, eb = b & 0x7F800000u, ep = (v4u)p & 0x7F800000u;
+-    return vfp_any((v4i)(ea == 0x7F800000u) | (v4i)(eb == 0x7F800000u) | (v4i)(ep >= 0x7E800000u) |
+-                   ((v4i)(ep < 0x0C800000u) & (v4i)(((v4u)p & 0x7FFFFFFFu) != 0u)));
+-}
+-// deadlocked-recomp 0052: with AVX-512 (Zen 4: the VU0 units built with PS2_VU0_FLAGS=-march=znver4) the truncated
+-// product and sum come straight from round-toward-zero arithmetic (EVEX embedded rounding, 512-bit with the upper
+-// lanes zeroed) instead of the round-to-nearest result plus its TwoProduct/TwoSum error term. The path choice
+-// (vfp_odd on the round-to-nearest result) is unchanged, so lanes near overflow/underflow still take fp::.
+-#if defined(__AVX512F__) && !defined(PS2_VU_NO_RZ)
+-#define PS2_VU_RZ 1
+-} // namespace ps2::vuops
+-#include <immintrin.h>
+-namespace ps2::vuops {
+-PS2_VU_INLINE v4f vmul_rz(v4f a, v4f b) {
+-    return (v4f)_mm512_castps512_ps128(_mm512_mul_round_ps(_mm512_zextps128_ps512((__m128)a), _mm512_zextps128_ps512((__m128)b), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC));
+-}
+-PS2_VU_INLINE v4f vadd_rz(v4f a, v4f b) {
+-    return (v4f)_mm512_castps512_ps128(_mm512_add_round_ps(_mm512_zextps128_ps512((__m128)a), _mm512_zextps128_ps512((__m128)b), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC));
+-}
+-#else
+-#define PS2_VU_RZ 0
+-#endif
+-PS2_VU_INLINE v4u vmulf(v4u a, v4u b) {
+-    a = vfp_flush(a);
+-    b = vfp_flush(b);
+-    const v4f fa = (v4f)a, fb = (v4f)b;
+-    const v4f p = fa * fb;
+-    if (vfp_odd(a, b, p) || vfp_any((v4i)(((a | b) & 0x7F800000u) < 0x0C800000u) & (v4i)(((a & b) & 0x7FFFFFFFu) != 0u)))
+-        return v4u{fp::mul(a[0], b[0]), fp::mul(a[1], b[1]), fp::mul(a[2], b[2]), fp::mul(a[3], b[3])};
+-#if PS2_VU_RZ
+-    return vfp_flush((v4u)vmul_rz(fa, fb));
+-#else
+-    const v4f ah = (v4f)(a & 0xFFFFF000u), bh = (v4f)(b & 0xFFFFF000u);
+-    const v4f al = fa - ah, bl = fb - bh;
+-    const v4f e = (((ah * bh - p) + ah * bl) + al * bh) + al * bl;
+-    return vfp_trunc(p, e);
+-#endif
+-}
+-PS2_VU_INLINE v4u vaddf(v4u a, v4u b) {
+-    a = vfp_flush(a);
+-    b = vfp_flush(b);
+-    const v4i aa = (v4i)(a & 0x7FFFFFFFu), ba = (v4i)(b & 0x7FFFFFFFu);
+-    const v4u swap = (v4u)(ba > aa);
+-    const v4u big = (b & swap) | (a & ~swap), small = (a & swap) | (b & ~swap);
+-    const v4i diff = (v4i)((big >> 23) & 0xFFu) - (v4i)((small >> 23) & 0xFFu);
+-    // clear diff-1 low bits of the smaller operand (all of it from diff 25 on, keeping the sign)
+-    const v4i sh = diff - 1;
+-    const v4i low = __builtin_convertvector((v4f)(v4u)((sh + 127) << 23), v4i) - 1;  // 2^sh - 1
+-    const v4i lowc = (low & (v4i)(sh > 0) & (v4i)(sh < 24)) | (v4i)(sh >= 24);
+-    const v4u sq = (small & ~(v4u)lowc & ~((v4u)(sh >= 24) & 0x7FFFFFFFu)) | (small & 0x80000000u);
+-    const v4u bq = (v4u)(sh >= 24) & 0x80000000u & small;
+-    const v4u smallq = (sq & ~(v4u)(sh >= 24)) | bq;
+-    const v4f x = (v4f)big, y = (v4f)smallq;
+-    const v4f s = x + y;
+-    if (vfp_odd(a, b, s)) return v4u{fp::add(a[0], b[0]), fp::add(a[1], b[1]), fp::add(a[2], b[2]), fp::add(a[3], b[3])};
+-#if PS2_VU_RZ
+-    return vfp_flush((v4u)vadd_rz(x, y));
+-#else
+-    const v4f yv = s - x;
+-    const v4f e = (x - (s - yv)) + (y - yv);
+-    return vfp_trunc(s, e);
+-#endif
+-}
+-PS2_VU_INLINE v4u vsubf(v4u a, v4u b) { return vaddf(a, b ^ 0x80000000u); }
+ PS2_VU_INLINE std::uint32_t xadd(std::uint32_t a, std::uint32_t b) { return fp::add(a, b); }
+ PS2_VU_INLINE std::uint32_t xsub(std::uint32_t a, std::uint32_t b) { return fp::sub(a, b); }
+ PS2_VU_INLINE std::uint32_t xmul(std::uint32_t a, std::uint32_t b) { return fp::mul(a, b); }
+diff --git a/runtime/include/ps2/vfp.hpp b/runtime/include/ps2/vfp.hpp
+new file mode 100644
+--- /dev/null
++++ b/runtime/include/ps2/vfp.hpp
+@@ -0,0 +1,113 @@
++#pragma once
++
++// deadlocked-recomp 0076: the 128-bit lane types and the exact (fp::-identical) vector float add/mul, split out of
++// vu_ops.hpp so vu.hpp (COP2 macro ops in EE code) can use them too. Moved unchanged.
++
++#include "cpu.hpp"
++#include "fpu.hpp"
++
++#include <cstdint>
++#include <cstring>
++#if defined(__AVX512F__) && !defined(PS2_VU_NO_RZ)
++#include <immintrin.h>
++#endif
++
++#ifndef PS2_VU_INLINE
++#define PS2_VU_INLINE inline __attribute__((always_inline))
++#endif
++
++namespace ps2::vuops {
++
++typedef std::uint32_t v4u __attribute__((vector_size(16)));
++typedef std::int32_t v4i __attribute__((vector_size(16)));
++typedef float v4f __attribute__((vector_size(16)));
++
++PS2_VU_INLINE v4u vload(const Reg128 &r) {
++    v4u v;
++    std::memcpy(&v, &r, 16);
++    return v;
++}
++PS2_VU_INLINE void vstore(Reg128 &r, v4u v) { std::memcpy(&r, &v, 16); }
++PS2_VU_INLINE v4u vsplat(std::uint32_t x) { return v4u{x, x, x, x}; }
++PS2_VU_INLINE v4u vsel(v4u old, v4u now, v4u mask) { return (now & mask) | (old & ~mask); }
++
++// deadlocked-recomp 0023: the exact runner's PS2 float rules (fp::, truncating) lane by lane, for
++// vurecomp --vu0 so compiled VU0 code matches it bit for bit. Operands already went through vfix.
++// deadlocked-recomp 0027: fp::add/sub/mul in plain SSE2 float lanes with the same results.
++// Host float rounds to nearest; the exact rounding error (TwoSum / Dekker TwoProduct) tells
++// whether that rounded away from zero, in which case the truncated result is one ulp lower.
++// fp::add first truncates the smaller operand at half an ulp of the larger (one guard bit).
++// Lanes with exponent-255 inputs, or results near overflow or underflow, take the scalar path.
++PS2_VU_INLINE bool vfp_any(v4i m) { return (m[0] | m[1] | m[2] | m[3]) != 0; }
++PS2_VU_INLINE v4u vfp_flush(v4u x) { return x & ((v4u)((x & 0x7F800000u) != 0u) | 0x80000000u); }
++PS2_VU_INLINE v4u vfp_trunc(v4f p, v4f e) {
++    // p rounded away from zero when e is nonzero with the opposite sign
++    const v4u pu = (v4u)p, eu = (v4u)e;
++    const v4u away = (v4u)(((pu ^ eu) & 0x80000000u) != 0u) & (v4u)((eu & 0x7FFFFFFFu) != 0u);
++    v4u r = pu + away;  // away is all-ones, so this subtracts one from the magnitude bits
++    return vfp_flush(r);
++}
++PS2_VU_INLINE bool vfp_odd(v4u a, v4u b, v4f p) {
++    const v4u ea = a & 0x7F800000u, eb = b & 0x7F800000u, ep = (v4u)p & 0x7F800000u;
++    return vfp_any((v4i)(ea == 0x7F800000u) | (v4i)(eb == 0x7F800000u) | (v4i)(ep >= 0x7E800000u) |
++                   ((v4i)(ep < 0x0C800000u) & (v4i)(((v4u)p & 0x7FFFFFFFu) != 0u)));
++}
++// deadlocked-recomp 0052: with AVX-512 (Zen 4: the VU0 units built with PS2_VU0_FLAGS=-march=znver4) the truncated
++// product and sum come straight from round-toward-zero arithmetic (EVEX embedded rounding, 512-bit with the upper
++// lanes zeroed) instead of the round-to-nearest result plus its TwoProduct/TwoSum error term. The path choice
++// (vfp_odd on the round-to-nearest result) is unchanged, so lanes near overflow/underflow still take fp::.
++#if defined(__AVX512F__) && !defined(PS2_VU_NO_RZ)
++#define PS2_VU_RZ 1
++PS2_VU_INLINE v4f vmul_rz(v4f a, v4f b) {
++    return (v4f)_mm512_castps512_ps128(_mm512_mul_round_ps(_mm512_zextps128_ps512((__m128)a), _mm512_zextps128_ps512((__m128)b), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC));
++}
++PS2_VU_INLINE v4f vadd_rz(v4f a, v4f b) {
++    return (v4f)_mm512_castps512_ps128(_mm512_add_round_ps(_mm512_zextps128_ps512((__m128)a), _mm512_zextps128_ps512((__m128)b), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC));
++}
++#else
++#define PS2_VU_RZ 0
++#endif
++PS2_VU_INLINE v4u vmulf(v4u a, v4u b) {
++    a = vfp_flush(a);
++    b = vfp_flush(b);
++    const v4f fa = (v4f)a, fb = (v4f)b;
++    const v4f p = fa * fb;
++    if (vfp_odd(a, b, p) || vfp_any((v4i)(((a | b) & 0x7F800000u) < 0x0C800000u) & (v4i)(((a & b) & 0x7FFFFFFFu) != 0u)))
++        return v4u{fp::mul(a[0], b[0]), fp::mul(a[1], b[1]), fp::mul(a[2], b[2]), fp::mul(a[3], b[3])};
++#if PS2_VU_RZ
++    return vfp_flush((v4u)vmul_rz(fa, fb));
++#else
++    const v4f ah = (v4f)(a & 0xFFFFF000u), bh = (v4f)(b & 0xFFFFF000u);
++    const v4f al = fa - ah, bl = fb - bh;
++    const v4f e = (((ah * bh - p) + ah * bl) + al * bh) + al * bl;
++    return vfp_trunc(p, e);
++#endif
++}
++PS2_VU_INLINE v4u vaddf(v4u a, v4u b) {
++    a = vfp_flush(a);
++    b = vfp_flush(b);
++    const v4i aa = (v4i)(a & 0x7FFFFFFFu), ba = (v4i)(b & 0x7FFFFFFFu);
++    const v4u swap = (v4u)(ba > aa);
++    const v4u big = (b & swap) | (a & ~swap), small = (a & swap) | (b & ~swap);
++    const v4i diff = (v4i)((big >> 23) & 0xFFu) - (v4i)((small >> 23) & 0xFFu);
++    // clear diff-1 low bits of the smaller operand (all of it from diff 25 on, keeping the sign)
++    const v4i sh = diff - 1;
++    const v4i low = __builtin_convertvector((v4f)(v4u)((sh + 127) << 23), v4i) - 1;  // 2^sh - 1
++    const v4i lowc = (low & (v4i)(sh > 0) & (v4i)(sh < 24)) | (v4i)(sh >= 24);
++    const v4u sq = (small & ~(v4u)lowc & ~((v4u)(sh >= 24) & 0x7FFFFFFFu)) | (small & 0x80000000u);
++    const v4u bq = (v4u)(sh >= 24) & 0x80000000u & small;
++    const v4u smallq = (sq & ~(v4u)(sh >= 24)) | bq;
++    const v4f x = (v4f)big, y = (v4f)smallq;
++    const v4f s = x + y;
++    if (vfp_odd(a, b, s)) return v4u{fp::add(a[0], b[0]), fp::add(a[1], b[1]), fp::add(a[2], b[2]), fp::add(a[3], b[3])};
++#if PS2_VU_RZ
++    return vfp_flush((v4u)vadd_rz(x, y));
++#else
++    const v4f yv = s - x;
++    const v4f e = (x - (s - yv)) + (y - yv);
++    return vfp_trunc(s, e);
++#endif
++}
++PS2_VU_INLINE v4u vsubf(v4u a, v4u b) { return vaddf(a, b ^ 0x80000000u); }
++
++}

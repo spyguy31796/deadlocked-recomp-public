@@ -1,0 +1,57 @@
+deadlocked-recomp: PS2_VU1_PROF lists VU0 programs by start address (calls, alongside-EE calls, work and spin pairs).
+--- a/runtime/src/vu_micro.cpp
++++ b/runtime/src/vu_micro.cpp
+@@ -1032,6 +1032,9 @@
+ // and prints the VU1 share of wall time plus the busiest programs (entry address, calls, ms).
+ // deadlocked-recomp 0004 spin-detection counters (defined below)
+ extern std::uint64_t g_vu0_work_pairs, g_vu0_spin_pairs, g_vu0_skipped_syncs, g_vu0_head_spins, g_vu0_heads_learned;
++// deadlocked-recomp 0016 (PS2_VU1_PROF): VU0 programs by start address.
++struct Vu0Stat { std::uint64_t calls = 0, alongside = 0, work = 0, spin = 0; };
++std::unordered_map<std::uint32_t, Vu0Stat> g_vu0_by_addr;
+ bool vu0_spin_on();
+ bool vu0_pcspin_on();
+ 
+@@ -1070,6 +1073,15 @@
+                      (g_vu0_skipped_syncs - skip0) / frames, vu0_spin_on() ? "on" : "off (PS2_VU0_SPIN=0)");
+         std::fprintf(stderr, "[vu1-prof] VU0 PC spin heads: %llu learned, %llu head spins total%s\n", (unsigned long long)g_vu0_heads_learned,
+                      (unsigned long long)g_vu0_head_spins, vu0_pcspin_on() ? "" : " (off, PS2_VU0_PCSPIN=0)");
++        {
++            std::vector<std::pair<std::uint32_t, Vu0Stat>> w(g_vu0_by_addr.begin(), g_vu0_by_addr.end());
++            std::sort(w.begin(), w.end(), [](const auto &a, const auto &b) { return a.second.work + a.second.spin > b.second.work + b.second.spin; });
++            for (std::size_t i = 0; i < w.size() && i < 12; ++i) {
++                const Vu0Stat &t = w[i].second;
++                std::fprintf(stderr, "[vu1-prof]   VU0 %04X calls %llu alongside %llu  work pairs/frame %.0f  spin pairs/frame %.0f  work pairs/call %.0f\n", w[i].first,
++                             (unsigned long long)t.calls, (unsigned long long)t.alongside, t.work / frames, t.spin / frames, t.work / std::max<double>(1.0, double(t.calls)));
++            }
++        }
+         std::vector<std::pair<std::uint32_t, Stat>> v(by_pc.begin(), by_pc.end());
+         std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second.ns > b.second.ns; });
+         for (std::size_t i = 0; i < v.size() && i < 20; ++i)
+@@ -1543,7 +1555,17 @@
+ 
+ // Runs up to `budget` pairs in stretches of at most `chunk`; true once the program has ended.
+ // Stops early (false) at the first stretch that changed nothing, and then marks VU0 blocked.
++bool step_checked_inner(std::uint32_t budget, std::uint32_t chunk);
+ bool step_checked(std::uint32_t budget, std::uint32_t chunk) {
++    if (!g_prof_window) return step_checked_inner(budget, chunk);
++    const std::uint64_t w0 = g_vu0_work_pairs, s0 = g_vu0_spin_pairs;
++    const bool ended = step_checked_inner(budget, chunk);
++    Vu0Stat &t = g_vu0_by_addr[g_vu0_run.address & 4095u];
++    t.work += g_vu0_work_pairs - w0;
++    t.spin += g_vu0_spin_pairs - s0;
++    return ended;
++}
++bool step_checked_inner(std::uint32_t budget, std::uint32_t chunk) {
+     if (vu0_spin_on() && !vu0_spin_mem() && vu0_pcspin_on()) return step_pcspin(budget, chunk);
+     Vu0Regs &r = *g_vu0_run.u.regs;
+     for (std::uint32_t done = 0; done < budget;) {
+@@ -1603,7 +1625,9 @@
+         vu0_finish();
+         start_exact(g_vu0_run, 0, address);
+         g_vu0_spin.blocked = false;
++        if (g_prof_window) ++g_vu0_by_addr[address & 4095u].calls;
+         if (!step_checked(kVu0FirstBudget, vu0_chunk())) {
++            if (g_prof_window) ++g_vu0_by_addr[address & 4095u].alongside;
+             ps2::g_vu0_active = true;
+             static bool told = false;
+             if (!told) std::fprintf(stderr, "[vu0] program at 0x%04X runs alongside the EE\n", address);

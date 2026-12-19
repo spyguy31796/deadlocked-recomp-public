@@ -1,0 +1,56 @@
+--- a/runtime/include/ps2/vu_ops.hpp
++++ b/runtime/include/ps2/vu_ops.hpp
+@@ -459,6 +459,24 @@
+     return vfp_any((v4i)(ea == 0x7F800000u) | (v4i)(eb == 0x7F800000u) | (v4i)(ep >= 0x7E800000u) |
+                    ((v4i)(ep < 0x0C800000u) & (v4i)(((v4u)p & 0x7FFFFFFFu) != 0u)));
+ }
++// deadlocked-recomp 0052: with AVX-512 (Zen 4: the VU0 units built with PS2_VU0_FLAGS=-march=znver4) the truncated
++// product and sum come straight from round-toward-zero arithmetic (EVEX embedded rounding, 512-bit with the upper
++// lanes zeroed) instead of the round-to-nearest result plus its TwoProduct/TwoSum error term. The path choice
++// (vfp_odd on the round-to-nearest result) is unchanged, so lanes near overflow/underflow still take fp::.
++#if defined(__AVX512F__) && !defined(PS2_VU_NO_RZ)
++#define PS2_VU_RZ 1
++} // namespace ps2::vuops
++#include <immintrin.h>
++namespace ps2::vuops {
++PS2_VU_INLINE v4f vmul_rz(v4f a, v4f b) {
++    return (v4f)_mm512_castps512_ps128(_mm512_mul_round_ps(_mm512_zextps128_ps512((__m128)a), _mm512_zextps128_ps512((__m128)b), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC));
++}
++PS2_VU_INLINE v4f vadd_rz(v4f a, v4f b) {
++    return (v4f)_mm512_castps512_ps128(_mm512_add_round_ps(_mm512_zextps128_ps512((__m128)a), _mm512_zextps128_ps512((__m128)b), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC));
++}
++#else
++#define PS2_VU_RZ 0
++#endif
+ PS2_VU_INLINE v4u vmulf(v4u a, v4u b) {
+     a = vfp_flush(a);
+     b = vfp_flush(b);
+@@ -466,10 +484,14 @@
+     const v4f p = fa * fb;
+     if (vfp_odd(a, b, p) || vfp_any((v4i)(((a | b) & 0x7F800000u) < 0x0C800000u) & (v4i)(((a & b) & 0x7FFFFFFFu) != 0u)))
+         return v4u{fp::mul(a[0], b[0]), fp::mul(a[1], b[1]), fp::mul(a[2], b[2]), fp::mul(a[3], b[3])};
++#if PS2_VU_RZ
++    return vfp_flush((v4u)vmul_rz(fa, fb));
++#else
+     const v4f ah = (v4f)(a & 0xFFFFF000u), bh = (v4f)(b & 0xFFFFF000u);
+     const v4f al = fa - ah, bl = fb - bh;
+     const v4f e = (((ah * bh - p) + ah * bl) + al * bh) + al * bl;
+     return vfp_trunc(p, e);
++#endif
+ }
+ PS2_VU_INLINE v4u vaddf(v4u a, v4u b) {
+     a = vfp_flush(a);
+@@ -488,9 +510,13 @@
+     const v4f x = (v4f)big, y = (v4f)smallq;
+     const v4f s = x + y;
+     if (vfp_odd(a, b, s)) return v4u{fp::add(a[0], b[0]), fp::add(a[1], b[1]), fp::add(a[2], b[2]), fp::add(a[3], b[3])};
++#if PS2_VU_RZ
++    return vfp_flush((v4u)vadd_rz(x, y));
++#else
+     const v4f yv = s - x;
+     const v4f e = (x - (s - yv)) + (y - yv);
+     return vfp_trunc(s, e);
++#endif
+ }
+ PS2_VU_INLINE v4u vsubf(v4u a, v4u b) { return vaddf(a, b ^ 0x80000000u); }
+ PS2_VU_INLINE std::uint32_t xadd(std::uint32_t a, std::uint32_t b) { return fp::add(a, b); }

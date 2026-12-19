@@ -1,0 +1,31 @@
+--- a/recomp/vurecomp.cpp
++++ b/recomp/vurecomp.cpp
+@@ -45,6 +45,7 @@
+     int target = -1;
+     unsigned mask = 0;
+     bool normalized = false;
++    bool vec_store = false;  // the target gets exactly uv (or vsel(old, uv, mask))
+     std::vector<int> shadow_reads;
+ };
+ 
+@@ -219,6 +220,7 @@
+         }
+         if (d == 0xF) u.post += std::format("vstore({}, uv); ", dst);
+         else u.post += std::format("vstore({0}, vsel(vload({0}), uv, {1})); ", dst, lane_mask(d));
++        u.vec_store = !e.empty();
+         u.sets_flags = flags;
+         if (flags && flags_live) u.post += std::format("flags(r, {}, {}u); fl.set_mac(r.mac, r.status); ", dst, d);
+         return u;
+@@ -694,7 +696,11 @@
+         const int lower_write = (hi & 0x80000000u) || !l.supported ? -1 : l.writes;
+         if (lower_write >= 0 && shadowed.count(lower_write)) o += std::format("{} = vfix(vload({})); ", shadow(lower_write), raw(lower_write));
+         if (u.target >= 0 && u.target != lower_write && shadowed.count(u.target)) {
+-            if (!u.normalized) o += std::format("{} = vfix(vload({})); ", shadow(u.target), raw(u.target));
++            // deadlocked-recomp 0061: VU0 (vfix is vraw there): a MAX/MIN/ABS/FTOI/ITOF result is the stored value, so the
++            // shadow takes it from the register instead of reloading the vf just stored. VURECOMP_VF_RELOAD=1 keeps the reload.
++            static const bool reload = std::getenv("VURECOMP_VF_RELOAD") != nullptr;
++            if (g_vu0 && u.vec_store && !reload) o += u.mask == 0xF ? std::format("{} = uv; ", shadow(u.target)) : std::format("{0} = vsel({0}, uv, {1}); ", shadow(u.target), lane_mask(u.mask));
++            else if (!u.normalized) o += std::format("{} = vfix(vload({})); ", shadow(u.target), raw(u.target));
+             else if (u.mask == 0xF) o += std::format("{} = uv; ", shadow(u.target));
+             else o += std::format("{0} = vsel({0}, uv, {1}); ", shadow(u.target), lane_mask(u.mask));
+         }

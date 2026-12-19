@@ -1,0 +1,123 @@
+From 8f56abd29a3f677e026f64c0805c6233c9ca7de4 Mon Sep 17 00:00:00 2001
+From: spyguy31796 <19476204+spyguy31796@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 16:01:42 -0800
+Subject: [PATCH] p38
+
+---
+ host/window.cpp            | 30 ++++++++++++++++++------------
+ runtime/src/gs/gpu/gpu.cpp | 11 ++++++++---
+ runtime/src/gs/gs.cpp      | 14 +++++++++-----
+ 3 files changed, 35 insertions(+), 20 deletions(-)
+
+diff --git a/host/window.cpp b/host/window.cpp
+index aaa16ce..9669413 100644
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -301,22 +301,28 @@ struct PaceTimer {
+     }
+ };
+ 
++// deadlocked-recomp 0038: the emulation runs on its own clock at the console's field rate (59.94 / 50 Hz), whatever the
++// display or audio does. The old loop paced on the audio queue (which never filled past ~15 ms, so it never waited) and
++// otherwise on FIFO present backpressure, which tied game speed to the display: slow-motion when a present missed a
++// vblank or the compositor throttled, too fast on a display above 60 Hz. A frame that runs late is not made up for
++// by a burst (at most 2 frames of catch-up), so the game does not speed up after a stall.
+ void pace() {
+     const PaceTimer timer;
+-    if (g_audio) {
+-        // The audio device clock paces emulation: wait while more than ~80 ms of sound is queued.
+-        while (SDL_GetQueuedAudioSize(g_audio) > 80 * kAudioBytesPerMs) SDL_Delay(1);
+-        return;
+-    }
+     const std::uint64_t frequency = SDL_GetPerformanceFrequency();
+-    const std::uint64_t period = frequency / (ps2::g_options.pal ? 50 : 60);
+-    const std::uint64_t now = SDL_GetPerformanceCounter();
+-    if (g_last && now - g_last < period) {
+-        SDL_Delay(static_cast<Uint32>((period - (now - g_last)) * 1000 / frequency));
+-        g_last += period;
+-    } else {
+-        g_last = now;
++    const std::uint64_t period = ps2::g_options.pal ? frequency / 50 : frequency * 1001 / 60000;
++    std::uint64_t now = SDL_GetPerformanceCounter();
++    if (!g_last) g_last = now;
++    g_last += period;
++    if (now > g_last + 2 * period) g_last = now;
++    while (now < g_last) {
++        const std::uint64_t left_ms = (g_last - now) * 1000 / frequency;
++        if (left_ms > 2) SDL_Delay(static_cast<Uint32>(left_ms - 1));
++        else std::this_thread::yield();
++        now = SDL_GetPerformanceCounter();
+     }
++    // Keep audio latency bounded if the sound side runs ahead.
++    if (g_audio)
++        while (SDL_GetQueuedAudioSize(g_audio) > 200 * kAudioBytesPerMs) SDL_Delay(1);
+ }
+ 
+ double process_cpu_seconds() {
+diff --git a/runtime/src/gs/gpu/gpu.cpp b/runtime/src/gs/gpu/gpu.cpp
+index eb35c11..a8f3b7c 100644
+--- a/runtime/src/gs/gpu/gpu.cpp
++++ b/runtime/src/gs/gpu/gpu.cpp
+@@ -1903,12 +1903,17 @@ bool attach_surface(const SurfaceTarget &target) {
+     g_present_mode = WGPUPresentMode_Fifo;
+     // deadlocked-recomp 0034: vsync (FIFO) by default for a steady 60 on a 60 Hz display; PS2_VSYNC=0 brings back
+     // the lowest-latency mode the surface offers.
++    // deadlocked-recomp 0038: mailbox (tear-free, never blocks) when the surface offers it, so pacing comes from the emulation
++    // clock alone; FIFO otherwise. PS2_VSYNC=fifo forces FIFO, PS2_VSYNC=0 the lowest-latency mode.
+     const char *vsync = std::getenv("PS2_VSYNC");
+-    if (vsync && vsync[0] == '0')
+-        for (const WGPUPresentMode wanted : {WGPUPresentMode_Immediate, WGPUPresentMode_Mailbox})
++    const bool force_fifo = vsync && std::strcmp(vsync, "fifo") == 0;
++    std::vector<WGPUPresentMode> order = {WGPUPresentMode_Mailbox};
++    if (vsync && vsync[0] == '0') order.push_back(WGPUPresentMode_Immediate);
++    if (!force_fifo)
++        for (const WGPUPresentMode wanted : order)
+             for (std::size_t i = 0; i < caps.presentModeCount; ++i)
+                 if (caps.presentModes[i] == wanted) g_present_mode = wanted;
+-    std::fprintf(stderr, "[window] present mode %s\n", g_present_mode == WGPUPresentMode_Fifo ? "FIFO (vsync)" : "immediate/mailbox (no vsync)");
++    std::fprintf(stderr, "[window] present mode %s\n", g_present_mode == WGPUPresentMode_Fifo ? "FIFO (vsync)" : g_present_mode == WGPUPresentMode_Mailbox ? "mailbox (vsync, non-blocking)" : "immediate (no vsync)");
+     wgpuSurfaceCapabilitiesFreeMembers(caps);
+     g_surface_width = target.width;
+     g_surface_height = target.height;
+diff --git a/runtime/src/gs/gs.cpp b/runtime/src/gs/gs.cpp
+index f59d8cb..d39fb66 100644
+--- a/runtime/src/gs/gs.cpp
++++ b/runtime/src/gs/gs.cpp
+@@ -1257,7 +1257,8 @@ bool copy_frame(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uin
+ }
+ 
+ std::atomic<std::uint32_t> g_presented{0};
+-std::uint32_t g_posted_presents = 0;
++std::uint64_t g_skipped_presents = 0;
++std::atomic<std::uint32_t> g_posted_presents{0};
+ 
+ void flush_and_wait() {
+ #ifdef PS2_GPU
+@@ -1269,9 +1270,11 @@ void start_thread() { queue::render().start(32u << 20); }
+ 
+ void post_present() {
+     const DisplayRegs regs = display_regs();
+-    queue::post(queue::kPresent, 0, 0, &regs, sizeof regs);
+-    ++g_posted_presents;
+-    for (std::uint32_t done = g_presented.load(); g_posted_presents - done > 2; done = g_presented.load()) queue::wait(g_presented, done);
++    // deadlocked-recomp 0038: the present carries its sequence number. The render thread skips a present once a newer one
++    // is posted, so a display that blocks (FIFO) or throttles never slows the emulation; the wait below only bounds memory.
++    const std::uint32_t seq = g_posted_presents.fetch_add(1) + 1;
++    queue::post(queue::kPresent, seq, 0, &regs, sizeof regs);
++    for (std::uint32_t done = g_presented.load(); seq - done > 8; done = g_presented.load()) queue::wait(g_presented, done);
+ }
+ 
+ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_present, double budget_ms) {
+@@ -1295,7 +1298,8 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
+         case queue::kPresent: {
+             DisplayRegs regs;
+             std::memcpy(&regs, payload, sizeof regs);
+-            on_present(regs);
++            if (h.arg0 == 0 || g_posted_presents.load() <= h.arg0 + 1u) on_present(regs);
++            else ++g_skipped_presents;
+             presented = true;
+             break;
+         }
+-- 
+2.47.3
+

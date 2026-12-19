@@ -1,0 +1,30 @@
+deadlocked-recomp: vurecomp --vu0 scalar fallbacks (OPMULA/OPMSUB etc.) use fp:: rules.
+diff --git a/recomp/vurecomp.cpp b/recomp/vurecomp.cpp
+index 0f8ccbf..7a6bfdd 100644
+--- a/recomp/vurecomp.cpp
++++ b/recomp/vurecomp.cpp
+@@ -249,6 +249,8 @@ Upper upper(std::uint32_t hi, bool flags_live) {
+         }
+         default: break;
+         }
++        // VU0: the scalar fallbacks (OPMULA/OPMSUB, partial masks) use the exact runner's fp:: rules too.
++        if (g_vu0 && (kind == Add || kind == Sub || kind == Mul || kind == Madd || kind == Msub || kind == Opmula || kind == Opmsub)) e = "x" + e;
+         u.pre += std::format("const std::uint32_t u{} = {}; ", kLane[i], e);
+     }
+     if (target == 0) {
+diff --git a/runtime/include/ps2/vu_ops.hpp b/runtime/include/ps2/vu_ops.hpp
+index 8e9c870..5678323 100644
+--- a/runtime/include/ps2/vu_ops.hpp
++++ b/runtime/include/ps2/vu_ops.hpp
+@@ -475,6 +475,11 @@ PS2_VU_INLINE v4u vaddf(v4u a, v4u b) {
+     return vfp_narrow((v4q)((v4d)vfp_wide(big) + (v4d)bq));
+ }
+ PS2_VU_INLINE v4u vsubf(v4u a, v4u b) { return vaddf(a, b ^ 0x80000000u); }
++PS2_VU_INLINE std::uint32_t xadd(std::uint32_t a, std::uint32_t b) { return fp::add(a, b); }
++PS2_VU_INLINE std::uint32_t xsub(std::uint32_t a, std::uint32_t b) { return fp::sub(a, b); }
++PS2_VU_INLINE std::uint32_t xmul(std::uint32_t a, std::uint32_t b) { return fp::mul(a, b); }
++PS2_VU_INLINE std::uint32_t xmadd(std::uint32_t c, std::uint32_t a, std::uint32_t b) { return fp::add(c, fp::mul(a, b)); }
++PS2_VU_INLINE std::uint32_t xmsub(std::uint32_t c, std::uint32_t a, std::uint32_t b) { return fp::sub(c, fp::mul(a, b)); }
+ PS2_VU_INLINE v4u vaddx(v4u a, v4u b) { return vaddf(a, b); }
+ PS2_VU_INLINE v4u vsubx(v4u a, v4u b) { return vsubf(a, b); }
+ PS2_VU_INLINE v4u vmulx(v4u a, v4u b) { return vmulf(a, b); }

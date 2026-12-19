@@ -1,0 +1,47 @@
+deadlocked-recomp: vurecomp --vu0 uses the exact runner's PS2 float rules (fp:: lane by lane) so compiled VU0 matches it bit for bit.
+diff --git a/recomp/vurecomp.cpp b/recomp/vurecomp.cpp
+index fb688ec..0c9d11a 100644
+--- a/recomp/vurecomp.cpp
++++ b/recomp/vurecomp.cpp
+@@ -675,6 +675,15 @@ std::string generate(const Program &p, std::string &name) {
+         replace_all(o, "vu::interpret(", "fl.flush_q(r); vu::interpret(");
+         replace_all(o, "r.tpc = ", "fl.flush_q(r); r.tpc = ");
+     }
++    if (g_vu0)  // VU0 follows the exact runner's PS2 float rules (fp::), not host rounding
++        for (const char *op : {"vaddn(", "vsubn(", "vmuln(", "vmaddn(", "vmsubn(", "vadd(", "vsub(", "vmul(", "vmadd(", "vmsub(", "vftoi(", "vitof("}) {
++            std::string to = op;
++            if (to[to.size() - 2] == 'n' && to != "vitof(") to[to.size() - 2] = 'x';
++            else to.insert(to.size() - 1, "x");
++            replace_all(o, std::string(" ") + op, std::string(" ") + to);
++            replace_all(o, std::string("(") + op, std::string("(") + to);
++            replace_all(o, std::string("=") + op, std::string("=") + to);
++        }
+     return local_vi(o);
+ }
+ 
+diff --git a/runtime/include/ps2/vu_ops.hpp b/runtime/include/ps2/vu_ops.hpp
+index 512731b..4d053ec 100644
+--- a/runtime/include/ps2/vu_ops.hpp
++++ b/runtime/include/ps2/vu_ops.hpp
+@@ -435,6 +435,21 @@ PS2_VU_INLINE v4u vsub(v4u a, v4u b) { return vsubn(vfix(a), vfix(b)); }
+ PS2_VU_INLINE v4u vmul(v4u a, v4u b) { return vmuln(vfix(a), vfix(b)); }
+ PS2_VU_INLINE v4u vmadd(v4u acc, v4u a, v4u b) { return vmaddn(vfix(acc), vfix(a), vfix(b)); }
+ PS2_VU_INLINE v4u vmsub(v4u acc, v4u a, v4u b) { return vmsubn(vfix(acc), vfix(a), vfix(b)); }
++// deadlocked-recomp 0023: the exact runner's PS2 float rules (fp::, truncating) lane by lane, for
++// vurecomp --vu0 so compiled VU0 code matches it bit for bit. Operands already went through vfix.
++PS2_VU_INLINE v4u vaddx(v4u a, v4u b) { return v4u{fp::add(a[0], b[0]), fp::add(a[1], b[1]), fp::add(a[2], b[2]), fp::add(a[3], b[3])}; }
++PS2_VU_INLINE v4u vsubx(v4u a, v4u b) { return v4u{fp::sub(a[0], b[0]), fp::sub(a[1], b[1]), fp::sub(a[2], b[2]), fp::sub(a[3], b[3])}; }
++PS2_VU_INLINE v4u vmulx(v4u a, v4u b) { return v4u{fp::mul(a[0], b[0]), fp::mul(a[1], b[1]), fp::mul(a[2], b[2]), fp::mul(a[3], b[3])}; }
++PS2_VU_INLINE v4u vmaddx(v4u c, v4u a, v4u b) {
++    return v4u{fp::add(c[0], fp::mul(a[0], b[0])), fp::add(c[1], fp::mul(a[1], b[1])), fp::add(c[2], fp::mul(a[2], b[2])), fp::add(c[3], fp::mul(a[3], b[3]))};
++}
++PS2_VU_INLINE v4u vmsubx(v4u c, v4u a, v4u b) {
++    return v4u{fp::sub(c[0], fp::mul(a[0], b[0])), fp::sub(c[1], fp::mul(a[1], b[1])), fp::sub(c[2], fp::mul(a[2], b[2])), fp::sub(c[3], fp::mul(a[3], b[3]))};
++}
++PS2_VU_INLINE v4u vftoix(v4u x, int fraction) { return v4u{fp::to_fixed(x[0], fraction), fp::to_fixed(x[1], fraction), fp::to_fixed(x[2], fraction), fp::to_fixed(x[3], fraction)}; }
++PS2_VU_INLINE v4u vitofx(v4u x, int fraction) {
++    return v4u{fp::from_fixed(static_cast<std::int32_t>(x[0]), fraction), fp::from_fixed(static_cast<std::int32_t>(x[1]), fraction), fp::from_fixed(static_cast<std::int32_t>(x[2]), fraction), fp::from_fixed(static_cast<std::int32_t>(x[3]), fraction)};
++}
+ PS2_VU_INLINE v4i vkey(v4u x) {
+     const v4u zero = (v4u)((x & 0x7F800000u) == 0u);
+     const v4u f = (x & ~zero) | (x & 0x80000000u & zero);

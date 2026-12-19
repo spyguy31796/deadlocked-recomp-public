@@ -1,0 +1,165 @@
+deadlocked-recomp: playable window build. Windows SDL2 window + Win32 WebGPU surface, vsync (FIFO) by default (PS2_VSYNC=0 off), PS2_PAD=modern trigger layout.
+diff --git a/host/window.cpp b/host/window.cpp
+index 4def8a1..99b0211 100644
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -2,10 +2,14 @@
+ 
+ #include "ps2/system.hpp"
+ 
++// deadlocked-recomp 0034: Windows window build (SDL2 VC package): SDL_MAIN_HANDLED, no POSIX headers, Win32 WebGPU surface.
++#define SDL_MAIN_HANDLED
+ #include <SDL.h>
+ #include <SDL_syswm.h>
++#ifndef _WIN32
+ #include <sys/resource.h>
+ #include <unistd.h>
++#endif
+ #ifdef __APPLE__
+ #include <SDL_metal.h>
+ #include <mach/mach.h>
+@@ -101,6 +105,13 @@ bool attach_gpu() {
+     }
+ #endif
+     switch (info.subsystem) {
++#if defined(_WIN32)
++    case SDL_SYSWM_WINDOWS:
++        target.kind = static_cast<ps2::WindowTarget::Kind>(4);  // gpu::SurfaceTarget::Win32 (kept out of system.hpp to spare a full rebuild)
++        target.display = info.info.win.hinstance;
++        target.surface = info.info.win.window;
++        break;
++#endif
+ #if defined(SDL_VIDEO_DRIVER_X11)
+     case SDL_SYSWM_X11:
+         target.kind = ps2::WindowTarget::X11;
+@@ -154,6 +165,15 @@ void open_pad(int device) {
+         }
+ }
+ 
++// PS2_PAD=modern swaps the shoulder/trigger layout (see docs/PLAY.md); anything else keeps the DualShock 2 layout.
++bool modern_pad() {
++    static const bool on = [] {
++        const char *e = std::getenv("PS2_PAD");
++        return e && std::strcmp(e, "modern") == 0;
++    }();
++    return on;
++}
++
+ void poll_port(int port) {
+     static bool plugged[2] = {};
+     SDL_GameController *pad = g_pads[port];
+@@ -182,8 +202,20 @@ void poll_port(int port) {
+             pressed |= bit;
+             pressure = static_cast<std::uint8_t>(std::max(1, v * 255 / 32767));
+         };
+-        trigger(SDL_CONTROLLER_AXIS_TRIGGERLEFT, kL2, l2);
+-        trigger(SDL_CONTROLLER_AXIS_TRIGGERRIGHT, kR2, r2);
++        if (modern_pad()) {
++            // deadlocked-recomp 0034, PS2_PAD=modern: triggers fire/aim like a modern shooter.
++            // RT -> R1 (fire), LT -> L2 (hold: look/zoom), RB -> R2 (quick switch), LB -> L1 (jump).
++            const std::uint16_t shoulders = pressed & (kL1 | kR1);
++            pressed &= static_cast<std::uint16_t>(~(kL1 | kR1));
++            if (shoulders & kR1) pressed |= kR2;
++            if (shoulders & kL1) pressed |= kL1;
++            std::uint8_t unused = 0xFF;
++            trigger(SDL_CONTROLLER_AXIS_TRIGGERRIGHT, kR1, unused);
++            trigger(SDL_CONTROLLER_AXIS_TRIGGERLEFT, kL2, l2);
++        } else {
++            trigger(SDL_CONTROLLER_AXIS_TRIGGERLEFT, kL2, l2);
++            trigger(SDL_CONTROLLER_AXIS_TRIGGERRIGHT, kR2, r2);
++        }
+         if (lx == 0x80) lx = axis(pad, SDL_CONTROLLER_AXIS_LEFTX);
+         if (ly == 0x80) ly = axis(pad, SDL_CONTROLLER_AXIS_LEFTY);
+         rx = axis(pad, SDL_CONTROLLER_AXIS_RIGHTX);
+@@ -288,24 +320,33 @@ void pace() {
+ }
+ 
+ double process_cpu_seconds() {
++#ifdef _WIN32
++    return 0.0;
++#else
+     rusage usage{};
+     getrusage(RUSAGE_SELF, &usage);
+     return static_cast<double>(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) + static_cast<double>(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1e6;
++#endif
+ }
+ 
+ double resident_mb() {
++#ifdef _WIN32
++    return 0.0;
++#endif
+ #ifdef __APPLE__
+     mach_task_basic_info_data_t task{};
+     mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+     if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, reinterpret_cast<task_info_t>(&task), &count) != KERN_SUCCESS) return 0.0;
+     return static_cast<double>(task.resident_size) / (1024.0 * 1024.0);
+ #endif
++#ifndef _WIN32
+     long pages = 0, resident = 0;
+     if (std::FILE *f = std::fopen("/proc/self/statm", "r")) {
+         if (std::fscanf(f, "%ld %ld", &pages, &resident) != 2) resident = 0;
+         std::fclose(f);
+     }
+     return static_cast<double>(resident) * static_cast<double>(sysconf(_SC_PAGESIZE)) / (1024.0 * 1024.0);
++#endif
+ }
+ 
+ void show_speed() {
+@@ -363,6 +404,8 @@ void queue_audio(const std::int16_t *samples, std::size_t frames) {
+ }
+ 
+ bool open_window(bool fullscreen) {
++    SDL_SetMainReady();
++    SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "0");
+     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) != 0) {
+         std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
+         return false;
+diff --git a/runtime/src/gs/gpu/gpu.cpp b/runtime/src/gs/gpu/gpu.cpp
+index 5a13c3e..d49bf45 100644
+--- a/runtime/src/gs/gpu/gpu.cpp
++++ b/runtime/src/gs/gpu/gpu.cpp
+@@ -1709,7 +1709,12 @@ bool attach_surface(const SurfaceTarget &target) {
+     WGPUSurfaceSourceXlibWindow xlib = WGPU_SURFACE_SOURCE_XLIB_WINDOW_INIT;
+     WGPUSurfaceSourceWaylandSurface wayland = WGPU_SURFACE_SOURCE_WAYLAND_SURFACE_INIT;
+     WGPUSurfaceSourceMetalLayer metal = WGPU_SURFACE_SOURCE_METAL_LAYER_INIT;
+-    if (target.kind == SurfaceTarget::Metal) {
++    WGPUSurfaceSourceWindowsHWND hwnd = WGPU_SURFACE_SOURCE_WINDOWS_HWND_INIT;  // deadlocked-recomp 0034
++    if (target.kind == SurfaceTarget::Win32) {
++        hwnd.hinstance = target.display;
++        hwnd.hwnd = target.surface;
++        sd.nextInChain = &hwnd.chain;
++    } else if (target.kind == SurfaceTarget::Metal) {
+         metal.layer = target.surface;
+         sd.nextInChain = &metal.chain;
+     } else if (target.kind == SurfaceTarget::X11) {
+@@ -1739,9 +1744,14 @@ bool attach_surface(const SurfaceTarget &target) {
+             break;
+         }
+     g_present_mode = WGPUPresentMode_Fifo;
+-    for (const WGPUPresentMode wanted : {WGPUPresentMode_Immediate, WGPUPresentMode_Mailbox})
+-        for (std::size_t i = 0; i < caps.presentModeCount; ++i)
+-            if (caps.presentModes[i] == wanted) g_present_mode = wanted;
++    // deadlocked-recomp 0034: vsync (FIFO) by default for a steady 60 on a 60 Hz display; PS2_VSYNC=0 brings back
++    // the lowest-latency mode the surface offers.
++    const char *vsync = std::getenv("PS2_VSYNC");
++    if (vsync && vsync[0] == '0')
++        for (const WGPUPresentMode wanted : {WGPUPresentMode_Immediate, WGPUPresentMode_Mailbox})
++            for (std::size_t i = 0; i < caps.presentModeCount; ++i)
++                if (caps.presentModes[i] == wanted) g_present_mode = wanted;
++    std::fprintf(stderr, "[window] present mode %s\n", g_present_mode == WGPUPresentMode_Fifo ? "FIFO (vsync)" : "immediate/mailbox (no vsync)");
+     wgpuSurfaceCapabilitiesFreeMembers(caps);
+     g_surface_width = target.width;
+     g_surface_height = target.height;
+diff --git a/runtime/src/gs/gpu/gpu.hpp b/runtime/src/gs/gpu/gpu.hpp
+index 734e4e4..e6aec82 100644
+--- a/runtime/src/gs/gpu/gpu.hpp
++++ b/runtime/src/gs/gpu/gpu.hpp
+@@ -15,7 +15,7 @@ struct DisplaySource {
+ };
+ 
+ struct SurfaceTarget {
+-    enum Kind { X11, Wayland, Canvas, Metal } kind;
++    enum Kind { X11, Wayland, Canvas, Metal, Win32 } kind;
+     void *display;
+     std::uint64_t window;
+     void *surface;

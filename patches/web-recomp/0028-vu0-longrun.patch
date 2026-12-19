@@ -1,0 +1,33 @@
+deadlocked-recomp: compiled VU0 calls run to the slice budget instead of the 16-pair spin chunk (PS2_VU0_LONGRUN=0 restores).
+diff --git a/runtime/src/vu_micro.cpp b/runtime/src/vu_micro.cpp
+index 4209ac6..60049eb 100644
+--- a/runtime/src/vu_micro.cpp
++++ b/runtime/src/vu_micro.cpp
+@@ -1536,6 +1536,15 @@ void vu0_check_report(std::uint32_t start, std::uint32_t n, const Vu0Regs &c, co
+     std::fprintf(stderr, "[vu0-check] start 0x%04X pairs %u:%s\n", start, n, d.c_str());
+ }
+ 
++// deadlocked-recomp 0028: PS2_VU0_LONGRUN=0 keeps compiled calls inside the 16-pair spin chunk.
++bool vu0_longrun_on() {
++    static const bool on = [] {
++        const char *e = std::getenv("PS2_VU0_LONGRUN");
++        return !(e && e[0] == '0');
++    }();
++    return on;
++}
++
+ Vu0ProgramFn vu0_lookup(std::uint32_t address) {
+     static std::uint32_t gen = 0;
+     static std::unordered_map<std::uint32_t, Vu0ProgramFn> cache;
+@@ -1601,7 +1610,10 @@ bool step_pcspin(std::uint32_t budget, std::uint32_t chunk) {
+             static ExactRun x0;
+             const bool check = vu0_check_on();
+             if (check) { r0 = r; std::memcpy(m0, g_vu0_mem, 4096); x0 = x; }
+-            const std::uint64_t res = g_vu0_fn(r, g_vu0_mem, x.pipe, x.pc, t0 + want, g_vu0_heads);
++            // 0028: compiled code is not held to the 16-pair spin chunk; it still exits at learned heads,
++            // and a stretch that changed nothing is still caught by the chunk compare below.
++            const std::uint32_t span = vu0_longrun_on() ? budget - done : want;
++            const std::uint64_t res = g_vu0_fn(r, g_vu0_mem, x.pipe, x.pc, t0 + span, g_vu0_heads);
+             n = x.pipe.t - t0;
+             if (check && n && !(res & kVu0NotRun)) {
+                 const Vu0Regs rc = r;

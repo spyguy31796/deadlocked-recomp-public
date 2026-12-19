@@ -1,0 +1,30 @@
+deadlocked-recomp: PS2_VU0_RECORD=DIR saves each distinct VU0 program (KEY_ENTRY.bin) for offline compilation.
+--- a/runtime/src/vu_micro.cpp
++++ b/runtime/src/vu_micro.cpp
+@@ -1626,6 +1626,26 @@
+         start_exact(g_vu0_run, 0, address);
+         g_vu0_spin.blocked = false;
+         if (g_prof_window) ++g_vu0_by_addr[address & 4095u].calls;
++        // deadlocked-recomp 0017: PS2_VU0_RECORD=DIR saves each distinct VU0 program (4 KB micro memory,
++        // named KEY_ENTRY.bin like the VU1 recordings) for offline compilation.
++        static const char *vu0_record = std::getenv("PS2_VU0_RECORD");
++        if (vu0_record) {
++            static std::unordered_set<std::uint64_t> saved;
++            static std::uint32_t seen_gen = 0;
++            static std::unordered_set<std::uint32_t> seen_entries;
++            if (seen_gen != g_generation[0]) { seen_gen = g_generation[0]; seen_entries.clear(); }
++            if (seen_entries.insert(address & 4095u).second) {
++                const std::vector<std::uint32_t> pcs = reachable(g_vu0_code, 4095u, address & 4095u);
++                const std::uint64_t key = program_key(g_vu0_code, pcs, address & 4095u);
++                if (saved.insert(key).second) {
++                    char name[64];
++                    std::snprintf(name, sizeof name, "%016llX_%04X.bin", static_cast<unsigned long long>(key), address & 4095u);
++                    std::filesystem::create_directories(vu0_record);
++                    std::ofstream(std::filesystem::path(vu0_record) / name, std::ios::binary).write(reinterpret_cast<const char *>(g_vu0_code), 4096);
++                    std::fprintf(stderr, "[vu0] recorded %s (%zu pairs reachable)\n", name, pcs.size());
++                }
++            }
++        }
+         if (!step_checked(kVu0FirstBudget, vu0_chunk())) {
+             if (g_prof_window) ++g_vu0_by_addr[address & 4095u].alongside;
+             ps2::g_vu0_active = true;

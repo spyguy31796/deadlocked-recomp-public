@@ -1,0 +1,183 @@
+deadlocked-recomp diagnostics: PS2_VU1_PROF=FROM,COUNT times VU1 program calls (share of wall time, busiest programs, XGKICK time, interpreter steps), VU0 (0004) time, work vs spin pairs, and GS queue waits.
+
+--- a/runtime/src/vu_micro.cpp
++++ b/runtime/src/vu_micro.cpp
+@@ -13,6 +13,8 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <chrono>
++#include <vector>
+ #include <cstddef>
+ #include <cmath>
+ #include <cstdio>
+@@ -467,6 +469,29 @@
+     return f;
+ }
+ 
++// deadlocked-recomp (PS2_VU1_PROF): VU1 interpreter steps, XGKICK time and qwords, read around each call
++std::uint64_t g_prof_steps = 0, g_prof_kick_ns = 0, g_prof_kick_qw = 0, g_prof_kicks = 0;
++bool g_prof_on = false;
++// VU0 (patch 0004 concurrency) cost inside the PS2_VU1_PROF window: VCALLMS starts, slices and finishes
++bool g_prof_window = false;
++int g_prof_vu0_depth = 0;
++std::uint64_t g_prof_vu0_ns = 0, g_prof_vu0_calls = 0, g_prof_vu0_slices = 0, g_prof_vu0_finishes = 0;
++struct Vu0Timer {
++    std::chrono::steady_clock::time_point t;
++    bool counted, on = false;
++    explicit Vu0Timer(std::uint64_t &counter) : counted(g_prof_window) {
++        if (!counted) return;
++        ++counter;
++        on = g_prof_vu0_depth++ == 0;
++        if (on) t = std::chrono::steady_clock::now();
++    }
++    ~Vu0Timer() {
++        if (!counted) return;
++        --g_prof_vu0_depth;
++        if (on) g_prof_vu0_ns += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t).count());
++    }
++};
++
+ void xgkick(Unit &u, std::uint32_t address) {
+     if (g_reference_dry) return;
+     std::uint8_t buffer[16 * 1024 + 16];
+@@ -488,6 +513,14 @@
+             std::memcpy(buffer + count * 16, qword(u, q), 16);
+         done = eop;
+     }
++    if (g_prof_on) {
++        const auto t = std::chrono::steady_clock::now();
++        gif::transfer(1, buffer, count);
++        g_prof_kick_ns += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t).count());
++        g_prof_kick_qw += count;
++        ++g_prof_kicks;
++        return;
++    }
+     gif::transfer(1, buffer, count);
+ }
+ 
+@@ -931,7 +964,89 @@
+     g_chaining = false;
+ }
+ 
++// deadlocked-recomp: PS2_VU1_PROF=FROM,COUNT times every VU1 program call in frames [FROM, FROM+COUNT)
++// and prints the VU1 share of wall time plus the busiest programs (entry address, calls, ms).
++// deadlocked-recomp 0004 spin-detection counters (defined below)
++extern std::uint64_t g_vu0_work_pairs, g_vu0_spin_pairs, g_vu0_skipped_syncs;
++bool vu0_spin_on();
++
++namespace vu1prof {
++struct Stat { std::uint64_t calls = 0, ns = 0, steps = 0, kick_ns = 0, kick_qw = 0, kicks = 0; };
++struct Prof {
++    bool on = false, done = false, started = false, seen = false;
++    std::uint64_t from = 0, count = 600, ns = 0, calls = 0;
++    double waited0[3] = {};
++    std::uint64_t work0 = 0, spin0 = 0, skip0 = 0;
++    std::chrono::steady_clock::time_point t0;
++    std::unordered_map<std::uint32_t, Stat> by_pc;
++    Prof() {
++        const char *s = std::getenv("PS2_VU1_PROF");
++        if (!s) return;
++        on = true;
++        g_prof_on = true;
++        from = std::strtoull(s, nullptr, 10);
++        if (const char *c = std::strchr(s, ',')) count = std::strtoull(c + 1, nullptr, 10);
++    }
++    void report(std::uint64_t frame) {
++        done = true;
++        const double wall = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++        const double frames = static_cast<double>(frame - from);
++        std::fprintf(stderr, "[vu1-prof] frames %llu-%llu: wall %.1f ms (%.2f ms/frame), VU1 %.1f ms (%.2f ms/frame, %.1f%%), %llu calls, %zu programs\n",
++                     (unsigned long long)from, (unsigned long long)frame, wall, wall / frames, ns / 1e6, ns / 1e6 / frames, 100.0 * ns / 1e6 / wall,
++                     (unsigned long long)calls, by_pc.size());
++        g_prof_window = false;
++        std::fprintf(stderr, "[vu1-prof] VU0 (EE thread): %.2f ms/frame, %llu VCALLMS, %llu slices, %llu finishes; queue waits ms/frame: emulation %.2f vu %.2f render %.2f\n",
++                     g_prof_vu0_ns / 1e6 / frames, (unsigned long long)g_prof_vu0_calls, (unsigned long long)g_prof_vu0_slices, (unsigned long long)g_prof_vu0_finishes,
++                     (gs::queue::waited_ms(gs::queue::Role::Emulation) - waited0[0]) / frames, (gs::queue::waited_ms(gs::queue::Role::Vu) - waited0[1]) / frames,
++                     (gs::queue::waited_ms(gs::queue::Role::Render) - waited0[2]) / frames);
++        std::fprintf(stderr, "[vu1-prof] VU0 pairs per frame: work %.0f, spin %.0f (%.1f%% spin); skipped COP2 syncs %.0f/frame; spin detection %s\n",
++                     (g_vu0_work_pairs - work0) / frames, (g_vu0_spin_pairs - spin0) / frames,
++                     100.0 * (g_vu0_spin_pairs - spin0) / std::max<double>(1.0, double(g_vu0_work_pairs - work0 + g_vu0_spin_pairs - spin0)),
++                     (g_vu0_skipped_syncs - skip0) / frames, vu0_spin_on() ? "on" : "off (PS2_VU0_SPIN=0)");
++        std::vector<std::pair<std::uint32_t, Stat>> v(by_pc.begin(), by_pc.end());
++        std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second.ns > b.second.ns; });
++        for (std::size_t i = 0; i < v.size() && i < 20; ++i)
++        {
++            const Stat &t = v[i].second;
++            const double c = t.calls ? static_cast<double>(t.calls) : 1.0;
++            std::fprintf(stderr, "[vu1-prof]   %04X calls %llu  %.2f ms  %.1f%% of VU1  %.2f us/call  xgkick %.2f ms (%.1f%%) %.1f kicks %.0f qw/call  interp steps/call %.0f\n",
++                         v[i].first, (unsigned long long)t.calls, t.ns / 1e6, 100.0 * t.ns / (ns ? ns : 1), t.ns / 1e3 / c, t.kick_ns / 1e6,
++                         100.0 * t.kick_ns / (t.ns ? t.ns : 1), t.kicks / c, t.kick_qw / c, t.steps / c);
++        }
++    }
++};
++Prof &prof() { static Prof p; return p; }
++}
++
++void run_entry_inner(int unit, std::uint32_t pc);
++
+ void run_entry(int unit, std::uint32_t pc) {
++    vu1prof::Prof &p = vu1prof::prof();
++    if (unit == 1 && p.on && !p.seen) { p.seen = true; std::fprintf(stderr, "[vu1-prof] first VU1 call at frame %llu\n", (unsigned long long)ps2::frame_count()); }
++    if (unit != 1 || !p.on || p.done) { run_entry_inner(unit, pc); return; }
++    const std::uint64_t frame = ps2::frame_count();
++    if (frame < p.from) { run_entry_inner(unit, pc); return; }
++    if (frame >= p.from + p.count) { p.report(frame); run_entry_inner(unit, pc); return; }
++    if (!p.started) {
++        p.started = true;
++        p.t0 = std::chrono::steady_clock::now();
++        g_prof_window = true;
++        p.work0 = g_vu0_work_pairs; p.spin0 = g_vu0_spin_pairs; p.skip0 = g_vu0_skipped_syncs;
++        for (int i = 0; i < 3; ++i) p.waited0[i] = gs::queue::waited_ms(static_cast<gs::queue::Role>(i));
++        std::fprintf(stderr, "[vu1-prof] first call in window at frame %llu\n", (unsigned long long)frame);
++        std::atexit([] { vu1prof::Prof &q = vu1prof::prof(); if (!q.done) q.report(ps2::frame_count()); });
++    }
++    const std::uint64_t steps0 = g_prof_steps, kns0 = g_prof_kick_ns, kqw0 = g_prof_kick_qw, k0 = g_prof_kicks;
++    const auto t = std::chrono::steady_clock::now();
++    run_entry_inner(unit, pc);
++    const std::uint64_t ns = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t).count());
++    p.ns += ns; ++p.calls;
++    vu1prof::Stat &st = p.by_pc[pc & 16383u];
++    st.ns += ns; ++st.calls;
++    st.steps += g_prof_steps - steps0; st.kick_ns += g_prof_kick_ns - kns0; st.kick_qw += g_prof_kick_qw - kqw0; st.kicks += g_prof_kicks - k0;
++}
++
++void run_entry_inner(int unit, std::uint32_t pc) {
+     // Compiled programs are the default; retain an interpreter override for
+     // differential checks and diagnosing newly recorded programs.
+     static const bool interpret_only = std::getenv("PS2_VU_INTERPRET") != nullptr;
+@@ -1137,6 +1252,7 @@
+         if (ending) {
+             pipe.flush_q(r);
+             r.tpc = pc;
++            if (n == 1) g_prof_steps += steps + 1;
+             return;
+         }
+         if (hi & 0x40000000u) ending = true;
+@@ -1289,6 +1405,7 @@
+ 
+ void vu0_finish() {
+     if (!ps2::g_vu0_active) return;
++    Vu0Timer timer(g_prof_vu0_finishes);
+     ps2::g_vu0_active = false;
+     g_vu0_spin.blocked = false;
+     if (!step_exact(g_vu0_run, kVu0Finish))
+@@ -1316,6 +1433,7 @@
+         return;
+     }
+     if (n == 0) {
++        Vu0Timer timer(g_prof_vu0_calls);
+         vu0_finish();
+         start_exact(g_vu0_run, 0, address);
+         g_vu0_spin.blocked = false;
+@@ -1340,7 +1458,9 @@
+ bool g_vu0_active = false;
+ 
+ void vu0_slice(Cpu &) {
+-    if (g_vu0_active && vu::vu0_slice_step()) g_vu0_active = false;
++    if (!g_vu0_active) return;
++    vu::Vu0Timer timer(vu::g_prof_vu0_slices);
++    if (vu::vu0_slice_step()) g_vu0_active = false;
+ }
+ 
+ void vcallms(Cpu &, std::uint32_t address) { vu::run(0, address); }

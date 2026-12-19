@@ -1,0 +1,63 @@
+deadlocked-recomp diagnostics: PS2_XGKICK_CHECK logs XGKICK packets with a GIF tag that runs past VU1 memory, with the kicking program.
+--- a/runtime/src/vu_micro.cpp
++++ b/runtime/src/vu_micro.cpp
+@@ -492,8 +492,16 @@
+     }
+ };
+ 
++// deadlocked-recomp diagnostics: PS2_XGKICK_CHECK logs XGKICKs whose first GIF tag runs past VU1 memory
++// (garbage tag), with the VU1 program entry that kicked it and the qwords around the address.
++std::uint32_t g_kick_entry = 0;
++
++void check_kick(Unit &u, std::uint32_t address);
++
+ void xgkick(Unit &u, std::uint32_t address) {
+     if (g_reference_dry) return;
++    static const bool check = std::getenv("PS2_XGKICK_CHECK") != nullptr;
++    if (check) [[unlikely]] check_kick(u, address);
+     std::uint8_t buffer[16 * 1024 + 16];
+     std::uint32_t q = address & (u.data_qwords - 1), count = 0;
+     bool done = false;
+@@ -524,6 +532,34 @@
+     gif::transfer(1, buffer, count);
+ }
+ 
++void check_kick(Unit &u, std::uint32_t address) {
++    static std::uint64_t kicks = 0, bad = 0;
++    ++kicks;
++    std::uint32_t q = address, used = 0, n = 0;
++    std::uint64_t prev0 = 0, prev1 = 0;
++    for (;;) {
++        Reg128 tag;
++        std::memcpy(&tag, qword(u, q), 16);
++        const std::uint64_t nloop = tag.d[0] & 0x7FFFu, flg = (tag.d[0] >> 58) & 3u;
++        std::uint64_t nreg = (tag.d[0] >> 60) & 0xFu;
++        if (!nreg) nreg = 16;
++        const std::uint64_t body = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
++        if (used + 1 + body > u.data_qwords) {
++            if (++bad <= 60)
++                std::fprintf(stderr, "[xgkick] frame %llu bad #%llu of %llu kicks: entry %04X addr %03X tag#%u at %03X: %016llX %016llX | previous tag %016llX %016llX\n",
++                             (unsigned long long)ps2::frame_count(), (unsigned long long)bad, (unsigned long long)kicks, g_kick_entry & 0x3FFFu,
++                             address & (u.data_qwords - 1), n, q & (u.data_qwords - 1), (unsigned long long)tag.d[0], (unsigned long long)tag.d[1],
++                             (unsigned long long)prev0, (unsigned long long)prev1);
++            return;
++        }
++        if ((tag.d[0] >> 15) & 1u) return;
++        prev0 = tag.d[0]; prev1 = tag.d[1];
++        used += 1 + static_cast<std::uint32_t>(body);
++        q += 1 + static_cast<std::uint32_t>(body);
++        ++n;
++    }
++}
++
+ // A VU branch that reads an integer register the instruction right before it
+ // wrote sees the value from before that write: the integer pipeline commits
+ // after the branch unit reads, and compiled game code counts on it (a loop
+@@ -1047,6 +1083,7 @@
+ }
+ 
+ void run_entry_inner(int unit, std::uint32_t pc) {
++    if (unit == 1) g_kick_entry = pc;
+     // Compiled programs are the default; retain an interpreter override for
+     // differential checks and diagnosing newly recorded programs.
+     static const bool interpret_only = std::getenv("PS2_VU_INTERPRET") != nullptr;

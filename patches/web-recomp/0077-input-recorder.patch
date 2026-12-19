@@ -1,0 +1,326 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -43,6 +43,7 @@
+     runtime/src/interp.cpp
+     recomp/r5900.cpp
+     runtime/src/system.cpp
++    runtime/src/input_rec.cpp
+     runtime/src/kernel.cpp
+     runtime/src/hw.cpp
+     runtime/src/cop.cpp
+diff --git a/host/main.cpp b/host/main.cpp
+--- a/host/main.cpp
++++ b/host/main.cpp
+@@ -1,4 +1,5 @@
+ #include "ps2/system.hpp"
++#include "ps2/input_rec.hpp"
+ 
+ #ifdef PS2_WINDOW
+ #include "window.hpp"
+@@ -10,6 +11,8 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <ctime>
++#include <algorithm>
+ #include <filesystem>
+ #include <fstream>
+ #include <set>
+@@ -22,6 +25,48 @@
+ 
+ namespace {
+ 
++// deadlocked-recomp 0077: pad input recorder. PS2_INPUT_PLAY=file replays a recording (headless or window).
++// Otherwise window runs record to logs/input-STAMP.rec (plus logs/input-STAMP.card, the card as it was at boot) when a
++// logs/ folder is next to the game; PS2_INPUT_REC=0 turns that off, PS2_INPUT_REC=path records to path (any mode).
++void setup_input(bool window) {
++    namespace fs = std::filesystem;
++    if (const char *play = std::getenv("PS2_INPUT_PLAY"); play && *play) {
++        ps2::input_rec::start_play(play);
++        return;
++    }
++    const char *rec = std::getenv("PS2_INPUT_REC");
++    if (rec && std::strcmp(rec, "0") == 0) return;
++    std::string path;
++    if (rec && *rec && std::strcmp(rec, "1") != 0) path = rec;
++    else if (window || (rec && std::strcmp(rec, "1") == 0)) {
++        std::error_code ec;
++        if (!fs::is_directory("logs", ec)) return;
++        const std::time_t t = std::time(nullptr);
++        char stamp[32];
++        std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", std::localtime(&t));
++        path = std::string("logs/input-") + stamp + ".rec";
++        // keep the newest 30 recordings (and their card copies)
++        std::vector<std::string> old;
++        for (const auto &e : fs::directory_iterator("logs", ec)) {
++            const std::string n = e.path().filename().string();
++            if (n.rfind("input-", 0) == 0 && n.size() > 4 && n.compare(n.size() - 4, 4, ".rec") == 0) old.push_back(e.path().string());
++        }
++        std::sort(old.begin(), old.end());
++        for (std::size_t i = 0; i + 29 < old.size(); ++i) {
++            fs::remove(old[i], ec);
++            fs::remove(old[i].substr(0, old[i].size() - 4) + ".card", ec);
++        }
++    }
++    if (path.empty()) return;
++    std::string card_copy = "-";
++    if (!ps2::g_options.memcard_path.empty()) {
++        std::error_code ec;
++        const std::string copy = path.substr(0, path.size() > 4 && path.compare(path.size() - 4, 4, ".rec") == 0 ? path.size() - 4 : path.size()) + ".card";
++        if (fs::exists(ps2::g_options.memcard_path, ec) && fs::copy_file(ps2::g_options.memcard_path, copy, fs::copy_options::overwrite_existing, ec)) card_copy = copy;
++    }
++    ps2::input_rec::start_record(path, card_copy);
++}
++
+ int usage() {
+     std::fprintf(stderr,
+                  "usage: ps2run <elf> [--arg text]... [--frames n] [--run n] [--ntsc] [--misses file]\n"
+@@ -119,6 +164,7 @@
+ #ifdef PS2_WINDOW
+     if (window && !open_window(fullscreen)) return 1;
+ #endif
++    setup_input(window && ps2::g_options.frames_dir.empty());
+     register_generated_code();
+     register_generated_vu();
+     register_generated_vu0();
+diff --git a/runtime/src/iop/sio2.cpp b/runtime/src/iop/sio2.cpp
+--- a/runtime/src/iop/sio2.cpp
++++ b/runtime/src/iop/sio2.cpp
+@@ -3,6 +3,7 @@
+ #include "hw.hpp"
+ #include "iop.hpp"
+ #include "ps2/system.hpp"
++#include "ps2/input_rec.hpp"
+ 
+ #include "ps2/state.hpp"
+ 
+@@ -72,6 +73,10 @@
+ 
+ void controller(int port, std::size_t at, std::uint32_t out_size) {
+     const std::vector<std::uint8_t> in(g_in.begin(), g_in.end());
++    // deadlocked-recomp 0077: data polls (0x42, 0x43 outside config) go through the input recorder/replayer.
++    if (port <= 1 && in.size() > 1 && in[0] == 0x01 && (in[1] == 0x42 || (in[1] == 0x43 && !g_pads[port].config)) &&
++        (input_rec::recording() || input_rec::playing()))
++        input_rec::on_poll(port, g_pads[port].connected, g_pads[port].buttons, g_pads[port].axes, g_feel[port].pressure);
+     if (port > 1 || !g_pads[port].connected || in.empty() || in[0] != 0x01) {
+         no_device();
+         return;
+diff --git a/runtime/src/iop/cdvd.cpp b/runtime/src/iop/cdvd.cpp
+--- a/runtime/src/iop/cdvd.cpp
++++ b/runtime/src/iop/cdvd.cpp
+@@ -1,6 +1,7 @@
+ #include "kernel.hpp"
+ 
+ #include "ps2/disc.hpp"
++#include "ps2/input_rec.hpp"
+ 
+ #include "ps2/state.hpp"
+ 
+@@ -134,7 +135,7 @@
+         c.r[2] = 1;
+     });
+     def("cdvdman", 24, "sceCdReadClock", [](Cpu &c) {
+-        const std::time_t t = std::time(nullptr);
++        const std::time_t t = ps2::input_rec::wall_time();
+         const std::tm *tm = std::gmtime(&t);
+         const std::uint32_t p = arg(c, 0);
+         write8(p + 0, 0);
+diff --git a/runtime/src/iop/cdvdfsv.cpp b/runtime/src/iop/cdvdfsv.cpp
+--- a/runtime/src/iop/cdvdfsv.cpp
++++ b/runtime/src/iop/cdvdfsv.cpp
+@@ -2,6 +2,7 @@
+ #include "sif.hpp"
+ 
+ #include "ps2/disc.hpp"
++#include "ps2/input_rec.hpp"
+ #include "ps2/memory.hpp"
+ 
+ #include "ps2/state.hpp"
+@@ -64,7 +65,7 @@
+     sif::register_hle_server(0x80000593u, [](std::uint32_t method, std::uint32_t args, std::uint32_t, std::uint32_t ret, std::uint32_t ret_size) {
+         switch (method) {
+         case 0x01: {
+-            const std::time_t t = std::time(nullptr);
++            const std::time_t t = ps2::input_rec::wall_time();
+             const std::tm *tm = std::gmtime(&t);
+             set_ee32(ret, 1);
+             std::uint8_t *clock = ps2::g_ram + ret + 4;
+diff --git a/runtime/include/ps2/input_rec.hpp b/runtime/include/ps2/input_rec.hpp
+new file mode 100644
+--- /dev/null
++++ b/runtime/include/ps2/input_rec.hpp
+@@ -0,0 +1,22 @@
++#pragma once
++
++#include <cstdint>
++#include <ctime>
++#include <string>
++
++// deadlocked-recomp 0077: pad input recorder / replayer (diagnostics).
++// Every pad data poll the game makes (SIO2 controller commands 0x42/0x43) is numbered per port. Recording writes the pad
++// state the game saw at each poll where it changed; replay feeds the same states back at the same poll numbers, so the
++// game sees the same input sequence on the headless and the threaded path. Host-side only: no emulated timing changes.
++namespace ps2::input_rec {
++
++bool start_record(const std::string &path, const std::string &card_copy);  // header + optional boot copy of the card
++bool start_play(const std::string &path);
++bool recording();
++bool playing();
++// Called for each pad data poll; records the state, or replaces it with the recorded one.
++void on_poll(int port, bool &connected, std::uint16_t &buttons, std::uint8_t axes[4], std::uint8_t pressure[16]);
++std::time_t wall_time();  // time(nullptr), or the recorded session's clock during replay
++void flush();
++
++}
+diff --git a/runtime/src/input_rec.cpp b/runtime/src/input_rec.cpp
+new file mode 100644
+--- /dev/null
++++ b/runtime/src/input_rec.cpp
+@@ -0,0 +1,146 @@
++#include "ps2/input_rec.hpp"
++
++#include "ps2/system.hpp"
++
++#include <cstdio>
++#include <cstring>
++#include <fstream>
++#include <vector>
++
++namespace ps2::input_rec {
++namespace {
++
++#pragma pack(push, 1)
++struct Entry {
++    std::uint32_t poll;   // per-port poll number
++    std::uint32_t frame;  // emulated frame when it was seen (diagnostic)
++    std::uint8_t port, connected;
++    std::uint16_t buttons;
++    std::uint8_t axes[4];
++    std::uint8_t pressure[16];
++};
++#pragma pack(pop)
++static_assert(sizeof(Entry) == 32);
++
++constexpr char kMagic[8] = {'P', 'S', '2', 'R', 'E', 'C', '1', '\n'};
++
++std::FILE *g_out = nullptr;
++bool g_play = false;
++std::vector<Entry> g_entries[2];
++std::size_t g_next[2] = {};
++std::uint32_t g_polls[2] = {};
++Entry g_last[2];
++bool g_have_last[2] = {};
++std::int64_t g_time_offset = 0;
++std::uint64_t g_flushed_frame = 0;
++
++std::uint64_t fnv(const std::string &path) {
++    std::ifstream in(path, std::ios::binary);
++    if (!in) return 0;
++    std::uint64_t h = 1469598103934665603ull;
++    char buf[65536];
++    while (in.read(buf, sizeof buf) || in.gcount())
++        for (std::streamsize i = 0; i < in.gcount(); ++i) h = (h ^ static_cast<std::uint8_t>(buf[i])) * 1099511628211ull;
++    return h;
++}
++
++}  // namespace
++
++bool recording() { return g_out != nullptr; }
++bool playing() { return g_play; }
++
++bool start_record(const std::string &path, const std::string &card_copy) {
++    std::FILE *f = std::fopen(path.c_str(), "wb");
++    if (!f) {
++        std::fprintf(stderr, "[input] cannot record to %s\n", path.c_str());
++        return false;
++    }
++    static char buffer[1 << 16];
++    std::setvbuf(f, buffer, _IOFBF, sizeof buffer);
++    // Text header (one line after the magic), then fixed 32-byte entries.
++    std::fwrite(kMagic, 1, sizeof kMagic, f);
++    std::fprintf(f, "time %lld card %s cardhash %016llx cardcopy %s disc %s\n", static_cast<long long>(std::time(nullptr)), g_options.memcard_path.c_str(),
++                 static_cast<unsigned long long>(fnv(g_options.memcard_path)), card_copy.c_str(), g_options.disc_path.c_str());
++    std::fflush(f);
++    g_out = f;
++    std::fprintf(stderr, "[input] recording pad input to %s\n", path.c_str());
++    return true;
++}
++
++bool start_play(const std::string &path) {
++    std::ifstream in(path, std::ios::binary);
++    char magic[8] = {};
++    if (!in.read(magic, 8) || std::memcmp(magic, kMagic, 8) != 0) {
++        std::fprintf(stderr, "[input] %s is not an input recording\n", path.c_str());
++        return false;
++    }
++    std::string header;
++    std::getline(in, header);
++    long long t = 0;
++    unsigned long long hash = 0;
++    char card[1024] = {};
++    if (std::sscanf(header.c_str(), "time %lld card %1023s cardhash %llx", &t, card, &hash) >= 1 && t) g_time_offset = t - static_cast<long long>(std::time(nullptr));
++    const std::uint64_t now_hash = fnv(g_options.memcard_path);
++    if (hash && now_hash != hash)
++        std::fprintf(stderr, "[input] warning: card %s (hash %016llx) is not the recorded boot card (hash %016llx); use the recording's .card copy\n",
++                     g_options.memcard_path.c_str(), static_cast<unsigned long long>(now_hash), hash);
++    Entry e;
++    std::size_t n = 0;
++    while (in.read(reinterpret_cast<char *>(&e), sizeof e)) {
++        if (e.port < 2) g_entries[e.port].push_back(e);
++        ++n;
++    }
++    g_play = true;
++    std::fprintf(stderr, "[input] replaying %zu pad changes from %s (%s)\n", n, path.c_str(), header.c_str());
++    return true;
++}
++
++void on_poll(int port, bool &connected, std::uint16_t &buttons, std::uint8_t axes[4], std::uint8_t pressure[16]) {
++    if (port < 0 || port > 1) return;
++    const std::uint32_t poll = g_polls[port]++;
++    if (g_play) {
++        auto &list = g_entries[port];
++        std::size_t &i = g_next[port];
++        while (i < list.size() && list[i].poll <= poll) {
++            g_last[port] = list[i++];
++            g_have_last[port] = true;
++        }
++        if (g_have_last[port]) {
++            const Entry &e = g_last[port];
++            connected = e.connected != 0;
++            buttons = e.buttons;
++            std::memcpy(axes, e.axes, 4);
++            std::memcpy(pressure, e.pressure, 16);
++        }
++        return;
++    }
++    if (!g_out) return;
++    Entry e{};
++    e.poll = poll;
++    e.frame = static_cast<std::uint32_t>(frame_count());
++    e.port = static_cast<std::uint8_t>(port);
++    e.connected = connected ? 1 : 0;
++    e.buttons = buttons;
++    std::memcpy(e.axes, axes, 4);
++    std::memcpy(e.pressure, pressure, 16);
++    Entry &last = g_last[port];
++    if (g_have_last[port] && last.connected == e.connected && last.buttons == e.buttons && std::memcmp(last.axes, e.axes, 4) == 0 &&
++        std::memcmp(last.pressure, e.pressure, 16) == 0)
++        return;
++    last = e;
++    g_have_last[port] = true;
++    std::fwrite(&e, sizeof e, 1, g_out);
++    // Buffered; pushed to disk about every 10 s of play so a killed session keeps nearly all of it.
++    if (e.frame >= g_flushed_frame + 600) {
++        g_flushed_frame = e.frame;
++        std::fflush(g_out);
++    }
++}
++
++std::time_t wall_time() { return static_cast<std::time_t>(static_cast<long long>(std::time(nullptr)) + g_time_offset); }
++
++void flush() {
++    if (g_out) std::fflush(g_out);
++}
++
++}  // namespace ps2::input_rec

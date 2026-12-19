@@ -1,0 +1,318 @@
+diff --git a/runtime/src/gs/gpu/gpu.cpp b/runtime/src/gs/gpu/gpu.cpp
+index a8f3b7c..c8b973d 100644
+--- a/runtime/src/gs/gpu/gpu.cpp
++++ b/runtime/src/gs/gpu/gpu.cpp
+@@ -13,6 +13,7 @@
+ #include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
++#include <cstdlib>
+ #include <cstring>
+ #include <deque>
+ #include <memory>
+@@ -39,7 +40,7 @@ constexpr std::uint32_t kParamStride = 256;
+ constexpr std::uint32_t kClutSlots = 2048;
+ constexpr std::uint32_t kClutEntries = 512;
+ constexpr std::uint32_t kPrimWords = 28;
+-constexpr std::uint32_t kSetupWords = 25;
++constexpr std::uint32_t kSetupWords = 32; // deadlocked-recomp 0041: +TEX1 mip fields, MIPTBP levels 1-6
+ constexpr std::uint32_t kDecodedWords = 4u << 20;
+ constexpr std::uint32_t kDecodePrims = 64;
+ 
+@@ -556,6 +557,7 @@ void plan_decodes(std::uint32_t prims) {
+             for (int k : kKey) same = same && o[k] == w[k];
+             if (same) {
+                 w[24] = d.offset;
++                if (d.src) w[25] &= ~0xEu;
+                 shared = true;
+                 break;
+             }
+@@ -568,6 +570,7 @@ void plan_decodes(std::uint32_t prims) {
+         if (texhook::on && (key = tex_key(w)) != 0) {
+             if (const texhook::Rep *r = tex_replacement(key, tw, th)) {
+                 src = arena_append(r->texels.data(), r->texels.size() * 4) + 1;
++                w[25] &= ~0xEu; // a replaced texture has no replaced mip levels: sample the pack image only
+                 ++texhook::replaced;
+             } else if (!texhook::dump_dir.empty() && !texhook::dumped.count(key)) dump = true;
+         }
+@@ -1155,6 +1158,11 @@ void read_back(WGPUBuffer source, std::uint64_t bytes, void *out, std::uint64_t
+     wgpuBufferUnmap(g_readback);
+ }
+ 
++bool mip_on() {
++    static const bool on = [] { const char *e = std::getenv("PS2_MIPMAP"); return !(e && e[0] == '0'); }();
++    return on;
++}
++
+ std::uint32_t make_setup(const State &st, std::uint64_t attr, std::uint32_t *w) {
+     const Context &c = st.ctx[(attr >> 9) & 1u];
+     std::uint32_t flags = 0;
+@@ -1203,6 +1211,17 @@ std::uint32_t make_setup(const State &st, std::uint64_t attr, std::uint32_t *w)
+     w[22] = g_clut_slot;
+     w[23] = z_max(zpsm);
+     w[24] = 0xFFFFFFFFu;
++    // deadlocked-recomp 0041: mipmapping. w[25] = LCM | MXL<<1 | MMIN<<4 | L<<8 | K<<16 (12-bit signed 7.4);
++    // w[26..31] = levels 1-6 as TBP | TBW<<16 (MIPTBP1/MIPTBP2; MTBA auto addresses are not modelled).
++    w[25] = (static_cast<std::uint32_t>(c.tex1) & 1u) | (((static_cast<std::uint32_t>(c.tex1) >> 2) & 7u) << 1) |
++            (((static_cast<std::uint32_t>(c.tex1) >> 6) & 7u) << 4) | (((static_cast<std::uint32_t>(c.tex1) >> 19) & 3u) << 8) |
++            ((static_cast<std::uint32_t>(c.tex1 >> 32) & 0xFFFu) << 16);
++    for (int l = 0; l < 3; ++l) {
++        const std::uint64_t m1 = c.miptbp1 >> (20 * l), m2 = c.miptbp2 >> (20 * l);
++        w[26 + l] = (static_cast<std::uint32_t>(m1) & 0x3FFFu) | ((static_cast<std::uint32_t>(m1 >> 14) & 0x3Fu) << 16);
++        w[29 + l] = (static_cast<std::uint32_t>(m2) & 0x3FFFu) | ((static_cast<std::uint32_t>(m2 >> 14) & 0x3Fu) << 16);
++    }
++    if (!mip_on()) w[25] = 1u; // PS2_MIPMAP=0: LCM=1, K=0 -> LOD 0 -> level 0 with the MMAG filter, as before 0041
+     return flags;
+ }
+ 
+diff --git a/runtime/src/gs/gpu/gs.wgsl b/runtime/src/gs/gpu/gs.wgsl
+index dfac6dc..a6c909b 100644
+--- a/runtime/src/gs/gpu/gs.wgsl
++++ b/runtime/src/gs/gpu/gs.wgsl
+@@ -438,6 +438,8 @@ struct Setup {
+     clut: u32,
+     zmax: u32,
+     dec: u32,
++    at: u32,
++    tex1: u32,
+     tf: Fmt,
+     ff: Fmt,
+     zf: Fmt,
+@@ -493,6 +495,8 @@ fn load_setup(at: u32) -> Setup {
+     s.clut = data[at + 22u];
+     s.zmax = data[at + 23u];
+     s.dec = data[at + 24u];
++    s.at = at;
++    s.tex1 = data[at + 25u];
+     s.tf = fmt_of(s.tpsm, s.tbp, s.tbw);
+     s.ff = fmt_of(s.fpsm, s.fbp, s.fbw);
+     s.zf = fmt_of(s.zpsm, s.zbp, s.fbw);
+@@ -605,8 +609,78 @@ fn convert(s: Setup, raw: u32) -> u32 {
+     }
+ }
+ 
+-fn sample(s: Setup, uin: f32, vin: f32, k: u32) -> u32 {
+-    if (!has(s, F_BILINEAR)) {
++// deadlocked-recomp 0041: GS mipmapping. LOD = K (LCM=1) or log2(1/|Q|) * 2^L + K; LOD <= 0 magnifies (MMAG),
++// otherwise MMIN picks the level filter: 0/1 level 0 nearest/linear, 2-5 = {nearest,linear} x {nearest level
++// (rounded), linear between levels}, levels clamped to MXL. Levels 1-6 come from MIPTBP1/2 (setup words 26-31).
++fn level_setup(s: Setup, l: u32) -> Setup {
++    var m = s;
++    let w = data[s.at + 25u + l];
++    m.tbp = w & 0x3FFFu;
++    m.tbw = (w >> 16u) & 0x3Fu;
++    m.tw = select(0u, s.tw - l, s.tw > l);
++    m.th = select(0u, s.th - l, s.th > l);
++    if (mode(s, 24u, 2u) == 2u) {
++        m.minu = s.minu >> l;
++        m.maxu = s.maxu >> l;
++    }
++    if (mode(s, 26u, 2u) == 2u) {
++        m.minv = s.minv >> l;
++        m.maxv = s.maxv >> l;
++    }
++    m.dec = 0xFFFFFFFFu;
++    m.tf = fmt_of(m.tpsm, m.tbp, m.tbw);
++    return m;
++}
++
++fn sample_level(s: Setup, l: u32, u: f32, v: f32, k: u32, bil: bool) -> u32 {
++    if (l == 0u) {
++        return sample_f(s, u, v, k, bil);
++    }
++    let sc = 1.0 / f32(1u << l);
++    return sample_f(level_setup(s, l), u * sc, v * sc, k, bil);
++}
++
++fn sample_mip(s: Setup, u: f32, v: f32, q: f32, k: u32) -> u32 {
++    let t1 = s.tex1;
++    let mxl = (t1 >> 1u) & 7u;
++    let mmin = (t1 >> 4u) & 7u;
++    if (mxl == 0u && mmin < 2u && (t1 & 1u) == 0u && (mmin & 1u) == select(0u, 1u, has(s, F_BILINEAR))) {
++        return sample_f(s, u, v, k, has(s, F_BILINEAR));
++    }
++    let kk = f32(bitcast<i32>(t1 << 4u) >> 20u) / 16.0;
++    var lod = kk;
++    if ((t1 & 1u) == 0u) {
++        lod = log2(1.0 / max(abs(q), 1e-30)) * f32(1u << ((t1 >> 8u) & 3u)) + kk;
++    }
++    if (lod <= 0.0) {
++        return sample_f(s, u, v, k, has(s, F_BILINEAR));
++    }
++    let bil = mmin == 1u || mmin >= 4u;
++    if (mmin < 2u || mxl == 0u || mmin > 5u) {
++        return sample_f(s, u, v, k, bil);
++    }
++    lod = min(lod, f32(mxl));
++    if (mmin == 2u || mmin == 4u) {
++        return sample_level(s, min(u32(floor(lod + 0.5)), mxl), u, v, k, bil);
++    }
++    let l0 = u32(floor(lod));
++    let f = lod - f32(l0);
++    let c0 = sample_level(s, l0, u, v, k, bil);
++    if (l0 >= mxl || f <= 0.0) {
++        return c0;
++    }
++    let c1 = sample_level(s, l0 + 1u, u, v, k, bil);
++    var out = 0u;
++    for (var ch = 0u; ch < 32u; ch = ch + 8u) {
++        let a = f32((c0 >> ch) & 0xFFu);
++        let b = f32((c1 >> ch) & 0xFFu);
++        out = out | (u32(clamp(a + (b - a) * f + 0.5, 0.0, 255.0)) << ch);
++    }
++    return out;
++}
++
++fn sample_f(s: Setup, uin: f32, vin: f32, k: u32, bil: bool) -> u32 {
++    if (!bil) {
+         return fetch(s, i32(floor(uin)), i32(floor(vin)), k);
+     }
+     let u = uin - 0.5;
+@@ -745,18 +819,18 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
+     if (has(s, F_TME)) {
+         var u: f32;
+         var v: f32;
++        var q = at.q;
++        if (q == 0.0) {
++            q = 1.0;
++        }
+         if (has(s, F_FST)) {
+             u = at.s / 16.0;
+             v = at.t / 16.0;
+         } else {
+-            var q = at.q;
+-            if (q == 0.0) {
+-                q = 1.0;
+-            }
+             u = at.s / q * f32(1u << s.tw);
+             v = at.t / q * f32(1u << s.th);
+         }
+-        let t = sample(s, u, v, k);
++        let t = sample_mip(s, u, v, q, k);
+         let tr = i32(t & 0xFFu);
+         let tg = i32((t >> 8u) & 0xFFu);
+         let tb = i32((t >> 16u) & 0xFFu);
+@@ -925,7 +999,7 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
+ }
+ 
+ const PRIM_WORDS: u32 = 28u;
+-const SETUP_WORDS: u32 = 25u;
++const SETUP_WORDS: u32 = 32u;
+ 
+ fn fat(i: u32) -> f32 {
+     return bitcast<f32>(data[i]);
+diff --git a/runtime/src/gs/raster.cpp b/runtime/src/gs/raster.cpp
+index 6aca80a..72e38f9 100644
+--- a/runtime/src/gs/raster.cpp
++++ b/runtime/src/gs/raster.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ 
+ namespace ps2::gs::raster {
+@@ -23,6 +24,10 @@ struct Setup {
+     int ofx, ofy;
+     std::uint32_t tbp, tbw, tpsm, tw, th, cpsm, csa;
+     bool tcc, bilinear;
++    bool lcm;
++    int mxl, mmin, lshift;
++    float k;
++    std::uint32_t mtbp[7], mtbw[7];
+     int tfx, wms, wmt;
+     std::uint32_t minu, maxu, minv, maxv;
+     std::uint32_t ta0, ta1;
+@@ -92,6 +97,45 @@ std::uint32_t sample(const Setup &s, float u, float v) {
+     return out;
+ }
+ 
++// deadlocked-recomp 0041: GS mipmapping (same rules as the GPU shader's sample_mip).
++std::uint32_t sample_level(const Setup &s, int l, float u, float v, bool bil) {
++    Setup m = s;
++    m.bilinear = bil;
++    if (l > 0) {
++        m.tbp = s.mtbp[l];
++        m.tbw = s.mtbw[l];
++        m.tw = s.tw > static_cast<std::uint32_t>(l) ? s.tw - l : 0u;
++        m.th = s.th > static_cast<std::uint32_t>(l) ? s.th - l : 0u;
++        if (s.wms == 2) { m.minu = s.minu >> l; m.maxu = s.maxu >> l; }
++        if (s.wmt == 2) { m.minv = s.minv >> l; m.maxv = s.maxv >> l; }
++        const float sc = 1.0f / static_cast<float>(1 << l);
++        u *= sc;
++        v *= sc;
++    }
++    return sample(m, u, v);
++}
++
++std::uint32_t sample_mip(const Setup &s, float u, float v, float q) {
++    float lod = s.k;
++    if (!s.lcm) lod = std::log2(1.0f / std::max(std::fabs(q), 1e-30f)) * static_cast<float>(1 << s.lshift) + s.k;
++    if (lod <= 0.0f) return sample_level(s, 0, u, v, s.bilinear);
++    const bool bil = s.mmin == 1 || s.mmin >= 4;
++    if (s.mmin < 2 || s.mxl == 0 || s.mmin > 5) return sample_level(s, 0, u, v, bil);
++    lod = std::min(lod, static_cast<float>(s.mxl));
++    if (s.mmin == 2 || s.mmin == 4) return sample_level(s, std::min(static_cast<int>(std::floor(lod + 0.5f)), s.mxl), u, v, bil);
++    const int l0 = static_cast<int>(std::floor(lod));
++    const float f = lod - static_cast<float>(l0);
++    const std::uint32_t c0 = sample_level(s, l0, u, v, bil);
++    if (l0 >= s.mxl || f <= 0.0f) return c0;
++    const std::uint32_t c1 = sample_level(s, l0 + 1, u, v, bil);
++    std::uint32_t out = 0;
++    for (int ch = 0; ch < 32; ch += 8) {
++        const float a = static_cast<float>((c0 >> ch) & 0xFFu), b = static_cast<float>((c1 >> ch) & 0xFFu);
++        out |= static_cast<std::uint32_t>(std::clamp(a + (b - a) * f + 0.5f, 0.0f, 255.0f)) << ch;
++    }
++    return out;
++}
++
+ std::uint32_t read_frame(const Setup &s, int x, int y) {
+     const std::uint32_t raw = read_pixel(s.fpsm, s.fbp, s.fbw, static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(y));
+     switch (s.fpsm) {
+@@ -150,15 +194,15 @@ void plot(const Setup &s, int x, int y, const Attr &at) {
+     int r = static_cast<int>(at.r), g = static_cast<int>(at.g), b = static_cast<int>(at.b), a = static_cast<int>(at.a);
+     if (s.tme) {
+         float u, v;
++        const float q = at.q != 0.0f ? at.q : 1.0f;
+         if (s.fst) {
+             u = at.s / 16.0f;
+             v = at.t / 16.0f;
+         } else {
+-            const float q = at.q != 0.0f ? at.q : 1.0f;
+             u = at.s / q * static_cast<float>(1 << s.tw);
+             v = at.t / q * static_cast<float>(1 << s.th);
+         }
+-        const std::uint32_t t = sample(s, u, v);
++        const std::uint32_t t = sample_mip(s, u, v, q);
+         const int tr = static_cast<int>(t & 0xFFu), tg = static_cast<int>((t >> 8) & 0xFFu), tb = static_cast<int>((t >> 16) & 0xFFu), ta = static_cast<int>(t >> 24);
+         switch (s.tfx) {
+         case 0:
+@@ -325,6 +369,27 @@ Setup make_setup(const State &st) {
+     s.cpsm = static_cast<std::uint32_t>(c.tex0 >> 51) & 0xFu;
+     s.csa = static_cast<std::uint32_t>(c.tex0 >> 56) & 0x1Fu;
+     s.bilinear = (c.tex1 >> 5) & 1u;
++    s.lcm = c.tex1 & 1u;
++    s.mxl = static_cast<int>(c.tex1 >> 2) & 7;
++    s.mmin = static_cast<int>(c.tex1 >> 6) & 7;
++    s.lshift = static_cast<int>(c.tex1 >> 19) & 3;
++    {
++        int kk = static_cast<int>(c.tex1 >> 32) & 0xFFF;
++        if (kk & 0x800) kk -= 0x1000;
++        s.k = static_cast<float>(kk) / 16.0f;
++    }
++    s.mtbp[0] = s.tbp;
++    s.mtbw[0] = s.tbw;
++    for (int l = 0; l < 3; ++l) {
++        s.mtbp[1 + l] = static_cast<std::uint32_t>(c.miptbp1 >> (20 * l)) & 0x3FFFu;
++        s.mtbw[1 + l] = static_cast<std::uint32_t>(c.miptbp1 >> (20 * l + 14)) & 0x3Fu;
++        s.mtbp[4 + l] = static_cast<std::uint32_t>(c.miptbp2 >> (20 * l)) & 0x3FFFu;
++        s.mtbw[4 + l] = static_cast<std::uint32_t>(c.miptbp2 >> (20 * l + 14)) & 0x3Fu;
++    }
++    {
++        static const bool on = [] { const char *e = std::getenv("PS2_MIPMAP"); return !(e && e[0] == '0'); }();
++        if (!on) s.lcm = true, s.k = 0.0f; // PS2_MIPMAP=0: level 0 with the MMAG filter, as before 0041
++    }
+     s.wms = static_cast<int>(c.clamp) & 3;
+     s.wmt = static_cast<int>(c.clamp >> 2) & 3;
+     s.minu = static_cast<std::uint32_t>(c.clamp >> 4) & 0x3FFu;

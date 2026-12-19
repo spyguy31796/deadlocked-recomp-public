@@ -1,0 +1,17 @@
+diff --git a/runtime/src/kernel.cpp b/runtime/src/kernel.cpp
+index cc98ae6..8364eed 100644
+--- a/runtime/src/kernel.cpp
++++ b/runtime/src/kernel.cpp
+@@ -46,9 +46,12 @@ struct Thread {
+     int suspends{};
+     WaitType wait{kWaitNone};
+     int wait_id{};
++    int pad_{}; // explicit so saved states never carry stack garbage
+     std::uint64_t order{};
++    std::uint64_t pad2_{};
+     ThreadContext context{};
+ };
++static_assert(sizeof(Thread) == 768 && offsetof(Thread, context) == 80, "Thread layout is part of the state format");
+ 
+ struct Semaphore {
+     int count{};

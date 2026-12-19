@@ -1,0 +1,27 @@
+deadlocked-recomp: vurecomp flags() computes the MAC bits for all four lanes at once (same bits).
+diff --git a/runtime/include/ps2/vu_ops.hpp b/runtime/include/ps2/vu_ops.hpp
+index cac90fe..d42ebd1 100644
+--- a/runtime/include/ps2/vu_ops.hpp
++++ b/runtime/include/ps2/vu_ops.hpp
+@@ -543,15 +543,12 @@ PS2_VU_INLINE v4u vitof(v4u x, int fraction) {
+ }
+ 
+ PS2_VU_INLINE void flags(Vu0Regs &r, const Reg128 &v, unsigned dest) {
+-    std::uint32_t mac = 0;
+-    for (int i = 0; i < 4; ++i) {
+-        if (!(dest & (8u >> i))) continue;
+-        const std::uint32_t bit = 3u - static_cast<std::uint32_t>(i);
+-        const std::uint32_t x = v.w[i];
+-        if (!(x & 0x7F800000u)) mac |= 1u << bit;
+-        if (x & 0x80000000u) mac |= 1u << (bit + 4);
+-        if ((x & 0x7FFFFFFFu) == 0x7FFFFFFFu) mac |= 1u << (bit + 12);
+-    }
++    // deadlocked-recomp 0031: the MAC bits for all four lanes at once (lane 0 is bit 3).
++    const v4u x = vload(v);
++    const v4u lane = v4u{8u, 4u, 2u, 1u} & vsplat(dest);
++    const v4u c = ((v4u)((x & 0x7F800000u) == 0u) & lane) | (((v4u)((x & 0x80000000u) != 0u) & lane) << 4) |
++                  (((v4u)((x & 0x7FFFFFFFu) == 0x7FFFFFFFu) & lane) << 12);
++    const std::uint32_t mac = c[0] | c[1] | c[2] | c[3];
+     r.mac = mac;
+     std::uint32_t status = r.status & 0xFF0u;
+     if (mac & 0x000Fu) status |= 0x1u;

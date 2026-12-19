@@ -1,0 +1,92 @@
+From: Recomp Lead <recomp@local>
+Subject: [PATCH 0092] widescreen: widen horizontal FOV at all 6 frustum cullers and weather frustum copy
+
+Patch 0088 widened camera+0xB0 (horizontal view tangent) only at the four loads
+inside camera setup (0x00546B38) and its copy at 0x00240100, leaving camera+0xB0
+(0x0023FEF0) at its 4:3 value (0.62003) in RAM.
+
+All six object frustum cullers in the single-player level images (0x3A0000) load
+[tan_h, tan_v, sec_h, sec_v] directly from camera+0xB0 via lqc2 and multiply by
+view_z, clipping mobys, ties, shrubs, tfrags, and effects at the 4:3 left/right
+boundaries in 16:9:
+  - 0x0058E624 (unit_007B) lqc2 vf20, 0xB0(at)
+  - 0x005BECE4 (unit_0087) lqc2 vf26, 0xB0(v0)
+  - 0x00620C28 (unit_00A0) lqc2 vf20, 0xB0(at)
+  - 0x00623AB4 (unit_00A0) lqc2 vf26, 0xB0(at)
+  - 0x00628814 (unit_00A2) lqc2 vf24, 0xB0(at)
+  - 0x0062AC48 (unit_00A2) lqc2 vf20, 0xB0(at)
+
+One additional site copies camera+0xB0 into 0x00293250 for the weather/particle
+frustum builder (0x0058BEF0):
+  - 0x0058BA30 (unit_007A) lw a1, 0xB0(v0)
+
+This patch hooks those 7 loads in interp.cpp + widescreen.cpp::interp_load() for
+untranslated levels; translated single-player level units are hooked via
+tools/ws/ws_cull_hooks.py. Zero .bss change; 4:3 (--widescreen off) is bit-identical.
+
+---
+--- a/runtime/src/interp.cpp
++++ b/runtime/src/interp.cpp
+@@ -155,7 +155,7 @@
+     case Lbu: { const auto x = ld8(addr(c, i)); if (rt) c.r[rt].d[0] = x; if (ws::g_on) [[unlikely]] ws::interp_load(c, i.pc, i.word); break; }
+     case Lh: { const auto x = ld16(addr(c, i)); if (rt) c.r[rt].sd[0] = static_cast<std::int16_t>(x); break; }
+     case Lhu: { const auto x = ld16(addr(c, i)); if (rt) c.r[rt].d[0] = x; break; }
+-    case Lw: { const auto x = ld32(addr(c, i)); if (rt) set32(c.r[rt], x); break; }
++    case Lw: { const auto x = ld32(addr(c, i)); if (rt) set32(c.r[rt], x); if (ws::g_on) [[unlikely]] ws::interp_load(c, i.pc, i.word); break; }
+     case Lwu: { const auto x = ld32(addr(c, i)); if (rt) c.r[rt].d[0] = x; break; }
+     case Ld: { const auto x = ld64(addr(c, i)); if (rt) c.r[rt].d[0] = x; break; }
+     case Sb: st8(addr(c, i), static_cast<std::uint8_t>(w(c, rt))); break;
+@@ -164,7 +164,7 @@
+     case Sd: st64(addr(c, i), d(c, rt)); break;
+     case Lwc1: c.f[i.ft()] = ld32(addr(c, i)); if (ws::g_on) [[unlikely]] ws::interp_load(c, i.pc, i.word); break;
+     case Swc1: st32(addr(c, i), c.f[i.ft()]); break;
+-    case Lqc2: ld128(addr(c, i) & ~15u, i.ft() ? c.vu0.vf[i.ft()] : scratch); break;
++    case Lqc2: ld128(addr(c, i) & ~15u, i.ft() ? c.vu0.vf[i.ft()] : scratch); if (ws::g_on) [[unlikely]] ws::interp_load(c, i.pc, i.word); break;
+     case Sqc2: st128(addr(c, i) & ~15u, c.vu0.vf[i.ft()]); break;
+ 
+     case Plzcw: if (rd) mmi::plzcw(c.r[rd], c.r[rs]); break;
+--- a/runtime/src/widescreen.cpp
++++ b/runtime/src/widescreen.cpp
+@@ -78,6 +78,23 @@
+     if (g_hud) std::fprintf(stderr, "[ws] 16:9 HUD proportions on (UI squeezed x %.2f around the centre)\n", static_cast<double>(kSqueeze));
+ }
+ 
++// deadlocked-recomp 0092: the 6 object frustum cullers (lqc2 vf*, 0xB0(cam)) and the weather/particle
++// frustum copy (lw a1, 0xB0(cam)) in the single-player level images (0x3A0000) read camera+0xB0 directly
++// instead of the 0x240100 frustum copy. Hook them in translated code (tools/ws/ws_cull_hooks.py) and here
++// for untranslated levels so mobys, ties, shrubs, tfrags and effects are not culled at the 4:3 edges.
++struct CullSite {
++    std::uint32_t pc, word;
++};
++constexpr CullSite kCullSites[] = {
++    {0x0058BA30u, 0x8C4500B0u},  // lw   a1,   0xB0(v0)  weather/particle frustum copy (0x293250)
++    {0x0058E624u, 0xD83400B0u},  // lqc2 vf20, 0xB0(at)  frustum culler (unit_007B)
++    {0x005BECE4u, 0xD85A00B0u},  // lqc2 vf26, 0xB0(v0)  frustum culler (unit_0087)
++    {0x00620C28u, 0xD83400B0u},  // lqc2 vf20, 0xB0(at)  frustum culler (unit_00A0)
++    {0x00623AB4u, 0xD83A00B0u},  // lqc2 vf26, 0xB0(at)  frustum culler (unit_00A0)
++    {0x00628814u, 0xD83800B0u},  // lqc2 vf24, 0xB0(at)  frustum culler (unit_00A2)
++    {0x0062AC48u, 0xD83400B0u},  // lqc2 vf20, 0xB0(at)  frustum culler (unit_00A2)
++};
++
+ void interp_load(Cpu &c, std::uint32_t pc, std::uint32_t word) {
+     for (int k = 0; k < 2; ++k) {
+         const std::uint32_t f = kFunctions[k];
+@@ -91,6 +108,18 @@
+             return;
+         }
+     }
++    if (pc >= 0x0058BA30u && pc <= 0x0062AC48u) {
++        for (const CullSite &s : kCullSites) {
++            if (pc != s.pc || word != s.word) continue;
++            const std::uint32_t rt = (word >> 16) & 31u;
++            if ((word >> 26) == 0x36u) {
++                if (rt) c.vu0.vf[rt].w[0] = widen_tan(c.vu0.vf[rt].w[0]);
++            } else {
++                if (rt) c.r[rt].sd[0] = static_cast<std::int32_t>(widen_tan(c.r[rt].w[0]));
++            }
++            return;
++        }
++    }
+ }
+ 
+ void hud_begin() {
