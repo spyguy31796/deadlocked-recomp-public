@@ -1,0 +1,360 @@
+diff -ruN a/scripts/apply_ws_hooks.py b/scripts/apply_ws_hooks.py
+--- /dev/null
++++ b/scripts/apply_ws_hooks.py
+@@ -0,0 +1,231 @@
++#!/usr/bin/env python3
++"""deadlocked-recomp: 16:9 widescreen hooks in the translated code (passes 1-3: 0088, 0089, 0092).
++
++apply_ws_hooks.py GENERATED_DIR OVERLAY_DIR [--check]
++
++The translated C++ is generated on your own machine from your own disc, and the widescreen fixes for
++projection, HUD and edge culling are small edits to it. This script finds each edit site by its guest
++address: it walks the generated lines from the address labels the translator emits, using your local
++overlay images only to step over instructions that emit no line (nop, sync, cache, pref) and to confirm
++the instruction class at each site. It embeds no game code. Run it after translating (and after any
++regeneration), before building ps2run. Idempotent; --check only reports.
++
++Sites (SCUS_974.65):
++  pass 1 (0088): camera setup, layout A 0x00447BA8 (image 1979E633) and layout B 0x00546B38 (level images):
++    +0x098 game 16:9 flag read, +0x124/+0x168 culling tangent, +0x320 frustum block copy, +0x3E0 projection x scale
++  pass 2 (0089): UI system draw 0x005D71A8 .. return 0x005D7240 in the single-player level images
++  pass 3 (0092): weather/particle frustum copy 0x0058BA30 and six frustum cullers 0x0058E624, 0x005BECE4,
++    0x00620C28, 0x00623AB4, 0x00628814, 0x0062AC48
++"""
++import glob, os, re, struct, sys
++
++LABEL = re.compile(r'^L_([0-9A-F]{8}):\s*$')
++PREFIX = ('vu0_sync(c);', 'vu0_macro(c);')
++INCLUDE = '#include "ps2/widescreen.hpp"  // deadlocked-recomp 0088'
++
++# instruction classes (primary opcode, expected immediate)
++LBU, LW, LWC1, LQ, LQC2 = 0x24, 0x23, 0x31, 0x1E, 0x36
++ADDIU, JR, SPECIAL = 0x09, 0x08, 0x00
++
++CAM = [  # offset from function start, allowed opcodes, immediate, edit kind
++    (0x098, (LBU,), 0xB3, 'flag'),
++    (0x124, (LWC1,), 0xB0, 'hfov'),
++    (0x168, (LWC1,), 0xB0, 'hfov'),
++    (0x320, (LQ,), 0xB0, 'hfov_q'),
++    (0x3E0, (LWC1,), 0xB0, 'hfov'),
++]
++CULL = [
++    (0x0058BA30, (LW,), 0xB0, 'hfov'),
++    (0x0058E624, (LQC2,), 0xB0, 'hfov_q'),
++    (0x005BECE4, (LQC2,), 0xB0, 'hfov_q'),
++    (0x00620C28, (LQC2,), 0xB0, 'hfov_q'),
++    (0x00623AB4, (LQC2,), 0xB0, 'hfov_q'),
++    (0x00628814, (LQC2,), 0xB0, 'hfov_q'),
++    (0x0062AC48, (LQC2,), 0xB0, 'hfov_q'),
++]
++HUD_ENTER, HUD_EXIT = 0x005D71A8, 0x005D7240
++ENTER_LINE = '    ::ps2::ws::hud_enter();  // deadlocked-recomp 0089'
++LEAVE_LINE = '    ::ps2::ws::hud_leave();  // deadlocked-recomp 0089'
++
++
++class Image:
++    def __init__(self, path, base=0x3A0000):
++        self.b = open(path, 'rb').read()
++        self.base = base
++
++    def word(self, a):
++        o = a - self.base
++        if o < 0 or o + 4 > len(self.b):
++            return None
++        return struct.unpack_from('<I', self.b, o)[0]
++
++
++def emits_nothing(x):
++    """Instructions the translator writes no line for."""
++    if x is None:
++        return False
++    if x == 0:  # nop
++        return True
++    op = x >> 26
++    if op in (0x2F, 0x33):  # cache, pref
++        return True
++    if op == 0 and (x & 0x3F) == 0x0F:  # sync
++        return True
++    return False
++
++
++def is_control(s):
++    """Branch, jump, call and return lines carry their delay slot on the same line."""
++    return 'goto ' in s or 'return;' in s or 'call(c,' in s or 'dispatch(c,' in s
++
++
++def map_lines(lines, img):
++    """index -> guest pc of the instruction that line belongs to."""
++    pc, out = None, {}
++
++    def skip(p):
++        while p is not None and emits_nothing(img.word(p)):
++            p += 4
++        return p
++
++    for i, raw in enumerate(lines):
++        s = raw.strip()
++        m = LABEL.match(s)
++        if m:
++            pc = skip(int(m.group(1), 16))
++            continue
++        if pc is None:
++            continue
++        if not s or s.startswith('c.budget -=') or s in PREFIX or s.startswith('//') or 'ps2::ws::hud_' in s:
++            continue
++        if s.startswith('goto ') or 'musttail' in s:
++            pc = None  # block exit; the next code is reached through a label
++            continue
++        pc = skip(pc)
++        out[i] = pc
++        pc = skip(pc + (8 if is_control(s) else 4))
++    return out
++
++
++def line_at(mapping, pc):
++    hits = [i for i, p in mapping.items() if p == pc]
++    if len(hits) != 1:
++        raise LookupError('%d generated lines map to 0x%08X' % (len(hits), pc))
++    return hits[0]
++
++
++def check_class(img, pc, ops, imm=None):
++    x = img.word(pc)
++    if x is None:
++        raise LookupError('0x%08X is outside the image' % pc)
++    op = x >> 26
++    if op not in ops or (imm is not None and (x & 0xFFFF) != imm):
++        raise LookupError('unexpected instruction class at 0x%08X' % pc)
++
++
++LD8 = re.compile(r'^(?P<pre>.*?)(?P<ld>ld8\(.*\))(?P<post>;)$')
++LD32 = re.compile(r'^(?P<pre>.*?)(?P<ld>ld32\(.*\))(?P<post>\)?;)$')
++LD128 = re.compile(r'^(?P<ld>ld128\(.*\);)(?P<post>.*)$')
++DEST128 = re.compile(r',\s*(?P<dst>[^;,]+)\);$')
++
++
++def edit_load(line, kind):
++    ind = line[:len(line) - len(line.lstrip())]
++    s = line.strip()
++    if 'ps2::ws::' in s:
++        return line, False
++    if kind == 'flag':
++        m = LD8.match(s)
++        if not m or 'ld8(' not in s:
++            raise LookupError('not a byte load: ' + s)
++        return ind + m.group('pre') + '::ps2::ws::game_flag(' + m.group('ld') + ')' + m.group('post'), True
++    if kind == 'hfov':
++        m = LD32.match(s)
++        if not m:
++            raise LookupError('not a word load: ' + s)
++        return ind + m.group('pre') + '::ps2::ws::hfov(' + m.group('ld') + ')' + m.group('post'), True
++    if kind == 'hfov_q':
++        m = LD128.match(s)
++        d = DEST128.search(s)
++        if not m or not d or m.group('post').strip():
++            raise LookupError('not a quad load: ' + s)
++        return ind + s + ' ::ps2::ws::hfov_q(' + d.group('dst').strip() + ');', True
++    raise ValueError(kind)
++
++
++def process(path, img, check):
++    text = open(path).read()
++    lines = text.split('\n')
++    labels = {int(m.group(1), 16) for m in (LABEL.match(l.strip()) for l in lines) if m}
++    mapping = map_lines(lines, img)
++    mapped = set(mapping.values())
++    jobs = []  # (pc, kind)
++    for f in (0x00447BA8, 0x00546B38):
++        if f in labels:
++            jobs += [(f + off, kind, ops, imm) for off, ops, imm, kind in CAM]
++    level = HUD_ENTER in labels
++    jobs += [(pc, kind, ops, imm) for pc, ops, imm, kind in CULL if pc in mapped]
++    if not jobs and not level:
++        return None
++    mapped = set(mapping.values())
++    edits = 0
++    for pc, kind, ops, imm in jobs:
++        if pc not in mapped:
++            continue  # the site is in another unit of this image
++        check_class(img, pc, ops, imm)
++        i = line_at(mapping, pc)
++        lines[i], changed = edit_load(lines[i], kind)
++        edits += changed
++    if level:
++        x = img.word(HUD_ENTER)
++        if x is None or x >> 26 != ADDIU:
++            raise LookupError('unexpected instruction class at 0x%08X' % HUD_ENTER)
++        x = img.word(HUD_EXIT)
++        if x is None or x >> 26 != SPECIAL or (x & 0x3F) != JR:
++            raise LookupError('unexpected instruction class at 0x%08X' % HUD_EXIT)
++        at = lines.index('L_%08X:' % HUD_ENTER)
++        if lines[at + 1] != ENTER_LINE:
++            lines.insert(at + 1, ENTER_LINE)
++            edits += 1
++        i = line_at(map_lines(lines, img), HUD_EXIT)
++        if lines[i - 1] != LEAVE_LINE:
++            lines.insert(i, LEAVE_LINE)
++            edits += 1
++    if INCLUDE not in lines and '#include "ps2/widescreen.hpp"' not in text:
++        k = lines.index('#include "units.hpp"')
++        lines.insert(k + 1, INCLUDE)
++        edits += 1
++    if edits and not check:
++        open(path, 'w').write('\n'.join(lines))
++    return edits
++
++
++def main():
++    if len(sys.argv) < 3:
++        sys.exit(__doc__)
++    gen, ovl, check = sys.argv[1], sys.argv[2], '--check' in sys.argv
++    files = touched = total = 0
++    for path in sorted(glob.glob(os.path.join(gen, 'm_003A0000_*_unit_*.cpp'))):
++        m = re.search(r'(m_003A0000_([0-9A-F]{8}))_unit_', os.path.basename(path))
++        img_path = os.path.join(ovl, '003A0000_%s.bin' % m.group(2))
++        if not os.path.exists(img_path):
++            continue
++        try:
++            n = process(path, Image(img_path), check)
++        except (LookupError, ValueError) as e:
++            sys.exit('%s: %s' % (os.path.basename(path), e))
++        if n is None:
++            continue
++        files += 1
++        if n:
++            touched += 1
++            total += n
++            print('%s: %d edits%s' % (os.path.basename(path), n, ' (check only)' if check else ''))
++    print('apply_ws_hooks: %d candidate units, %d changed, %d edits%s' % (files, touched, total, ' (check only)' if check else ''))
++    if files != 29:
++        print('apply_ws_hooks: warning: expected 29 translated units with widescreen sites, found %d '
++              '(fewer overlay images translated yet?)' % files, file=sys.stderr)
++
++
++if __name__ == '__main__':
++    main()
+diff -ruN a/scripts/port.sh b/scripts/port.sh
+--- a/scripts/port.sh
++++ b/scripts/port.sh
+@@ -206,6 +206,13 @@
+   echo "none recorded, the native runner interprets them and the page compiles them on the fly"
+ fi
+ 
++# deadlocked-recomp 0093: 16:9 hooks in the translated units (passes 1-3), after the last translation,
++# and widescreen site checks by instruction class in the runtime (interpreter path)
++if [ "$name" = deadlocked ]; then
++  python3 -I "$here/ws_class_checks.py" "$ROOT" || exit 1
++  if [ -d "$game/overlays" ]; then python3 -I "$here/apply_ws_hooks.py" "$generated" "$game/overlays" || exit 1; fi
++fi
++
+ echo "== [6/6] builds"
+ build_native
+ if [ "$web" = 1 ]; then
+diff -ruN a/scripts/ws_class_checks.py b/scripts/ws_class_checks.py
+--- /dev/null
++++ b/scripts/ws_class_checks.py
+@@ -0,0 +1,104 @@
++#!/usr/bin/env python3
++"""deadlocked-recomp 0093: check widescreen hook sites by instruction class, not by stored game words.
++
++ws_class_checks.py PS2_WEB_RECOMP_DIR
++
++Patches 0088, 0089 and 0092 add interpreter-side widescreen checks to runtime/src/widescreen.cpp that
++compare guest instructions with stored instruction words. Run this on the patched ps2-web-recomp tree
++after applying the patch set. It rewrites those checks to test the instruction class instead (opcode,
++load offset, and for the level-image test the prologue / return form), which behaves the same for
++SCUS_974.65. It finds the lines by their structure and addresses, so this file stores no game
++instruction words. Idempotent: a tree that is already converted is left unchanged.
++"""
++import os, re, sys
++
++HEX = r'0x[0-9A-Fa-f]{8}u'
++
++HELPERS = '''constexpr std::uint32_t OP_ADDIU = 0x09u, OP_LBU = 0x24u, OP_LW = 0x23u, OP_LWC1 = 0x31u, OP_LQ = 0x1Eu, OP_LQC2 = 0x36u;
++constexpr std::uint32_t REG_SP = 29u, REG_RA = 31u;
++inline std::uint32_t op_of(std::uint32_t w) { return w >> 26; }
++inline std::uint32_t rs_of(std::uint32_t w) { return (w >> 21) & 31u; }
++inline std::uint32_t rt_of(std::uint32_t w) { return (w >> 16) & 31u; }
++// a function prologue: addiu sp, sp, -N
++inline bool is_prologue(std::uint32_t w) {
++    return op_of(w) == OP_ADDIU && rs_of(w) == REG_SP && rt_of(w) == REG_SP && (w & 0x8000u) != 0;
++}
++'''
++
++
++def site_class(word):
++    op = word >> 26
++    names = {0x24: 'OP_LBU', 0x23: 'OP_LW', 0x31: 'OP_LWC1', 0x1E: 'OP_LQ', 0x36: 'OP_LQC2'}
++    if op not in names:
++        sys.exit('ws_class_checks: unexpected instruction class at a widescreen site')
++    return names[op], word & 0xFFFF
++
++
++def convert(text):
++    if 'is_prologue(' in text:
++        return text, False
++    n = 0
++
++    def sub(pattern, repl, s, flags=0, count=1):
++        nonlocal n
++        s2, k = re.subn(pattern, repl, s, count=count, flags=flags)
++        if k != count:
++            sys.exit('ws_class_checks: pattern not found (%d/%d): %s' % (k, count, pattern[:60]))
++        n += k
++        return s2
++
++    text = sub(r'// are from the function start and the word is the instruction there, checked before the fix applies\.\n',
++               '// are from the function start. Each site is checked by instruction class (opcode and load offset) before\n'
++               '// the fix applies, so no game instruction words are stored here.\n', text)
++    text = sub(r'struct Site \{\n    std::uint32_t offset, word;\n\};\n',
++               'struct Site {\n    std::uint32_t offset, op, imm;\n};\n', text)
++    text = sub(r'constexpr std::uint32_t kHead\[2\] = \{' + HEX + r', ' + HEX + r'\};[^\n]*\n',
++               HELPERS, text)
++
++    def cam(m):
++        op, imm = site_class(int(m.group(2).rstrip('u'), 16))
++        return '{%s, %s, 0x%Xu},%s' % (m.group(1), op, imm, m.group(3))
++    text, k = re.subn(r'\{(0x[0-9A-F]{3}u), (' + HEX + r')\},([^\n]*)', cam, text)
++    if k != 5:
++        sys.exit('ws_class_checks: expected 5 camera sites, found %d' % k)
++
++    text = sub(r'struct CullSite \{\n    std::uint32_t pc, word;\n\};\n',
++               'struct CullSite {\n    std::uint32_t pc, op;\n};\n', text)
++
++    def cull(m):
++        op, imm = site_class(int(m.group(2).rstrip('u'), 16))
++        if imm != 0xB0:
++            sys.exit('ws_class_checks: unexpected load offset at a culler site')
++        return '{%s, %s},%s' % (m.group(1), op, m.group(3))
++    text, k = re.subn(r'\{(0x00[0-9A-F]{6}u), (' + HEX + r')\},([^\n]*)', cull, text)
++    if k != 7:
++        sys.exit('ws_class_checks: expected 7 culler sites, found %d' % k)
++
++    text = sub(r'if \(pc != f \+ s\.offset \|\| word != s\.word \|\| ld32\(f\) != kHead\[k\]\) continue;',
++               'if (pc != f + s.offset || op_of(word) != s.op || (word & 0xFFFFu) != s.imm || !is_prologue(ld32(f))) continue;', text)
++    text = sub(r'if \(pc != s\.pc \|\| word != s\.word\) continue;',
++               'if (pc != s.pc || op_of(word) != s.op || (word & 0xFFFFu) != 0xB0u) continue;', text)
++    text = sub(r'    const bool level = ld32\(0x005D71A8u\) == ' + HEX + r' && ld32\(0x005D7240u\) == ' + HEX + r' && ld32\(0x00546B38u\) == ' + HEX + r';\n',
++               '    // level image: the UI draw starts with a prologue, returns with jr ra, and the layout-B camera setup starts with a prologue\n'
++               '    const std::uint32_t ret = ld32(0x005D7240u);\n'
++               '    const bool jr_ra = op_of(ret) == 0u && rs_of(ret) == REG_RA && (ret & 0x3Fu) == 0x08u;\n'
++               '    const bool level = is_prologue(ld32(0x005D71A8u)) && jr_ra && is_prologue(ld32(0x00546B38u));\n', text)
++    text = text.replace('tools/ws/ws_cull_hooks.py', 'tools/ws/apply_ws_hooks.py')
++    if re.search(HEX, '\n'.join(l for l in text.split('\n') if 'kHead' in l or 's.word' in l)):
++        sys.exit('ws_class_checks: stored words remain')
++    return text, True
++
++
++def main():
++    if len(sys.argv) != 2:
++        sys.exit(__doc__)
++    path = os.path.join(sys.argv[1], 'runtime', 'src', 'widescreen.cpp')
++    text = open(path).read()
++    new, changed = convert(text)
++    if changed:
++        open(path, 'w').write(new)
++    print('ws_class_checks: %s' % ('converted runtime/src/widescreen.cpp' if changed else 'already converted'))
++
++
++if __name__ == '__main__':
++    main()
